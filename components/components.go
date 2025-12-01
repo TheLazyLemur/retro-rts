@@ -17,12 +17,14 @@ type SelectableData struct {
 type UnitType int
 
 const (
-	UnitInfantry UnitType = iota
+	UnitMarine UnitType = iota
 	UnitTank
-	UnitArcher
+	UnitSniper
 )
 
 type UnitData struct {
+	Active         bool // Pool: false = available slot
+	NetId          int  // Stable network ID for multiplayer
 	Team           int
 	Type           UnitType
 	Speed          float32
@@ -32,6 +34,7 @@ type UnitData struct {
 	MaxHealth      float32
 	AttackCooldown float32 // Time between attacks
 	AttackTimer    float32 // Current cooldown (0 = ready to attack)
+	Engaging       bool    // True when actively attacking (stops movement)
 }
 
 type TargetData struct {
@@ -49,6 +52,7 @@ const (
 )
 
 type BuildingData struct {
+	Active         bool // Pool: false = available slot
 	Type           BuildingType
 	Team           int
 	RallyX, RallyY float32
@@ -65,6 +69,7 @@ type BuildingData struct {
 }
 
 type ResourceData struct {
+	Active bool // Pool: false = available slot
 	Amount int
 }
 

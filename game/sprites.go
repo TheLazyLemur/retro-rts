@@ -7,8 +7,8 @@ import (
 
 // 8x8 sprite patterns - 1 = white detail, 0 = team color
 var spritePatterns = map[components.UnitType][8][8]int{
-	// Infantry - humanoid shape
-	components.UnitInfantry: {
+	// Marine - humanoid shape
+	components.UnitMarine: {
 		{0, 0, 1, 1, 1, 1, 0, 0},
 		{0, 0, 1, 1, 1, 1, 0, 0},
 		{0, 1, 1, 0, 0, 1, 1, 0},
@@ -29,8 +29,8 @@ var spritePatterns = map[components.UnitType][8][8]int{
 		{1, 0, 1, 0, 0, 1, 0, 1},
 		{1, 1, 1, 1, 1, 1, 1, 1},
 	},
-	// Archer - bow on top
-	components.UnitArcher: {
+	// Sniper - scope on top
+	components.UnitSniper: {
 		{0, 1, 0, 0, 0, 0, 1, 0},
 		{0, 0, 1, 0, 0, 1, 0, 0},
 		{0, 0, 0, 1, 1, 0, 0, 0},

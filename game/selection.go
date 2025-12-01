@@ -94,13 +94,15 @@ const (
 	playerTeam                 = 1
 )
 
-// isPlayerTeam returns true if the entity belongs to the player (team 1)
+// isPlayerTeam returns true if the entity belongs to the player (team 1) and is active
 func isPlayerTeam(entry *donburi.Entry) bool {
 	if entry.HasComponent(components.Unit) {
-		return components.Unit.Get(entry).Team == playerTeam
+		unit := components.Unit.Get(entry)
+		return unit.Active && unit.Team == playerTeam
 	}
 	if entry.HasComponent(components.Building) {
-		return components.Building.Get(entry).Team == playerTeam
+		building := components.Building.Get(entry)
+		return building.Active && building.Team == playerTeam
 	}
 	return false
 }
@@ -110,12 +112,12 @@ func getEntityName(entry *donburi.Entry) string {
 	if entry.HasComponent(components.Unit) {
 		unit := components.Unit.Get(entry)
 		switch unit.Type {
-		case components.UnitInfantry:
-			return "Infantry"
+		case components.UnitMarine:
+			return "Marine"
 		case components.UnitTank:
 			return "Tank"
-		case components.UnitArcher:
-			return "Archer"
+		case components.UnitSniper:
+			return "Sniper"
 		}
 	}
 	if entry.HasComponent(components.Building) {
@@ -213,6 +215,9 @@ func (s *Selection) DeselectAll(world donburi.World, query *donburi.Query) {
 
 func (s *Selection) CommandSelectedTo(world donburi.World, query *donburi.Query, x, y float32) {
 	query.Each(world, func(entry *donburi.Entry) {
+		if !isPlayerTeam(entry) {
+			return
+		}
 		sel := components.Selectable.Get(entry)
 		if !sel.Selected {
 			return

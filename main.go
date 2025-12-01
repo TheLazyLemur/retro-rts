@@ -2,14 +2,22 @@ package main
 
 import (
 	"flag"
+	"fmt"
+	"time"
 
 	p8 "github.com/drpaneas/pigo8"
 
 	"retro/editor"
 	"retro/game"
+	"retro/game/netcmd"
 )
 
-var editorMode = flag.Bool("editor", false, "run in editor mode")
+var (
+	editorMode    = flag.Bool("editor", false, "run in editor mode")
+	multiplayer   = flag.Bool("mp", false, "enable multiplayer")
+	serverAddr    = flag.String("connect", "localhost", "server address to connect to")
+	serverPort    = flag.Int("port", 8080, "server port")
+)
 
 type Game struct {
 	rts          *game.RtsGame
@@ -20,6 +28,11 @@ type Game struct {
 func (g *Game) Init() {
 	g.rts = game.NewRtsGame()
 	g.rts.Init()
+
+	// Wire up command executor for local execution (single-player or echoed commands)
+	netcmd.CommandExecutor = func(cmd netcmd.Command) {
+		g.rts.QueueCommand(cmd)
+	}
 
 	// Only start editor server once (not on restart)
 	if *editorMode && g.editorServer == nil {
@@ -51,11 +64,32 @@ func (g *Game) Draw() {
 	}
 }
 
+var gameInstance *Game
+
 func main() {
 	flag.Parse()
 
-	gm := &Game{}
-	p8.InsertGame(gm)
+	gameInstance = &Game{}
+
+	// Init multiplayer if enabled
+	if *multiplayer {
+		pid := fmt.Sprintf("player-%d", time.Now().UnixNano()%10000)
+		netcmd.SetPlayerID(pid)
+
+		// Set up command handler for lockstep (queue for main thread)
+		netcmd.OnInput = func(playerID string, cmd netcmd.Command) {
+			if gameInstance.rts != nil {
+				gameInstance.rts.QueueCommand(cmd)
+			}
+		}
+
+		if err := netcmd.Connect(*serverAddr, *serverPort, pid); err != nil {
+			panic(err)
+		}
+		defer netcmd.Shutdown()
+	}
+
+	p8.InsertGame(gameInstance)
 
 	settings := p8.NewSettings()
 	settings.TargetFPS = 60

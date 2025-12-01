@@ -15,10 +15,14 @@ func setupTestWorld() (donburi.World, *donburi.Query) {
 }
 
 func createUnit(world donburi.World, x, y float32) *donburi.Entry {
-	entry := world.Entry(world.Create(components.Position, components.Selectable))
+	entry := world.Entry(world.Create(components.Position, components.Selectable, components.Unit))
 	pos := components.Position.Get(entry)
 	pos.X = x
 	pos.Y = y
+	// Mark as active player unit so isPlayerTeam returns true
+	unit := components.Unit.Get(entry)
+	unit.Active = true
+	unit.Team = 1
 	return entry
 }
 
@@ -28,9 +32,9 @@ func TestSelectAtPoint_DirectHit(t *testing.T) {
 	sel := &Selection{}
 
 	// Click directly on unit (unit spans 50-58)
-	found := sel.SelectAtPoint(world, query, 54, 54)
+	name := sel.SelectAtPoint(world, query, 54, 54)
 
-	if !found {
+	if name == "" {
 		t.Error("expected to find unit with direct hit")
 	}
 	if !components.Selectable.Get(entry).Selected {
@@ -44,9 +48,9 @@ func TestSelectAtPoint_ClickNearUnit(t *testing.T) {
 	sel := &Selection{}
 
 	// Click 5 pixels away from unit edge (unit spans 50-58, click at 63, 54)
-	found := sel.SelectAtPoint(world, query, 63, 54)
+	name := sel.SelectAtPoint(world, query, 63, 54)
 
-	if !found {
+	if name == "" {
 		t.Error("expected to find unit when clicking near it")
 	}
 	if !components.Selectable.Get(entry).Selected {
@@ -60,9 +64,9 @@ func TestSelectAtPoint_ClickTooFar(t *testing.T) {
 	sel := &Selection{}
 
 	// Click 20 pixels away from unit edge (unit spans 50-58, click at 78, 54)
-	found := sel.SelectAtPoint(world, query, 78, 54)
+	name := sel.SelectAtPoint(world, query, 78, 54)
 
-	if found {
+	if name != "" {
 		t.Error("expected not to find unit when clicking too far away")
 	}
 	if components.Selectable.Get(entry).Selected {
@@ -78,9 +82,9 @@ func TestSelectAtPoint_SelectsClosestUnit(t *testing.T) {
 
 	// Click between units but closer to closeUnit (click at 55, 50)
 	// farUnit center is at 34, closeUnit center is at 64
-	found := sel.SelectAtPoint(world, query, 55, 50)
+	name := sel.SelectAtPoint(world, query, 55, 50)
 
-	if !found {
+	if name == "" {
 		t.Error("expected to find a unit")
 	}
 	if components.Selectable.Get(farUnit).Selected {
@@ -95,9 +99,9 @@ func TestSelectAtPoint_NoUnits(t *testing.T) {
 	world, query := setupTestWorld()
 	sel := &Selection{}
 
-	found := sel.SelectAtPoint(world, query, 50, 50)
+	name := sel.SelectAtPoint(world, query, 50, 50)
 
-	if found {
+	if name != "" {
 		t.Error("expected not to find any unit when none exist")
 	}
 }

@@ -87,16 +87,21 @@ Camera pans automatically when cursor approaches screen edge. Clamped to map bou
 Hold Select to display a 2x2 quadrant overlay:
 
 ```
-┌─────────┬─────────┐
-│    1    │    2    │
-│ (Up+L)  │ (Up+R)  │
-├─────────┼─────────┤
-│    3    │    4    │
-│ (Dn+L)  │ (Dn+R)  │
-└─────────┴─────────┘
+┌─────────────┬─────────────┐
+│      1      │      2      │
+│ (Up+Left)   │ (Up+Right)  │
+├─────────────┼─────────────┤
+│      3      │      4      │
+│ (Down+Left) │ (Down+Right)│
+└─────────────┴─────────────┘
 ```
 
-- D-pad selects quadrant (diagonal or single direction)
+- D-pad diagonals select quadrant directly
+- Single directions default to nearest quadrant:
+  - Up → top-left (1)
+  - Down → bottom-left (3)
+  - Left → top-left (1)
+  - Right → top-right (2)
 - Selected quadrant highlighted in blue (12) with white border (7)
 - Release Select to jump camera to quadrant center
 - Cursor recenters on new view after jump
@@ -110,24 +115,24 @@ Hold Select to display a 2x2 quadrant overlay:
 
 | Type | Speed | Damage | Range | Health | Cost | Build Time |
 |------|-------|--------|-------|--------|------|------------|
-| Infantry | 0.6 | 5 | 10 | 30 | 25g | 3s |
-| Tank | 0.3 | 15 | 12 | 80 | 50g | 5s |
-| Archer | 0.5 | 8 | 40 | 20 | 35g | 4s |
+| Marine | 0.6 | 5 | 10 | 30 | 25g | 3s |
+| Tank | 0.3 | 15 | 30 | 80 | 50g | 5s |
+| Sniper | 0.5 | 8 | 40 | 20 | 35g | 4s |
 
 ### Attack Speed
 
 | Type | Cooldown |
 |------|----------|
-| Infantry | 1.0s |
+| Marine | 1.0s |
 | Tank | 1.5s |
-| Archer | 0.8s |
+| Sniper | 0.8s |
 
 ### Unit Sprites (8x8)
 
 Base = team color, 1 = white detail (color 7):
 
 ```
-Infantry:
+Marine:
 0 0 1 1 1 1 0 0
 0 0 1 1 1 1 0 0
 0 1 1 0 0 1 1 0
@@ -147,7 +152,7 @@ Tank:
 1 0 1 0 0 1 0 1
 1 1 1 1 1 1 1 1
 
-Archer:
+Sniper:
 0 1 0 0 0 0 1 0
 0 0 1 0 0 1 0 0
 0 0 0 1 1 0 0 0
@@ -178,9 +183,9 @@ White (7) rectangle outline, 1px outside unit bounds (so 10x10 total).
 
 | Building | Cost | Produces | Size |
 |----------|------|----------|------|
-| Barracks | 150g | Infantry | 16x16 |
+| Barracks | 150g | Marine | 16x16 |
 | Factory | 250g | Tank | 16x16 |
-| Range | 200g | Archer | 16x16 |
+| Range | 200g | Sniper | 16x16 |
 | Harvester | 100g | +10g/s income | 16x16 |
 
 ### Building Sprites (16x16)
@@ -316,9 +321,9 @@ Light gray (6) arrows at center: ^, >, v, <
 | Cursor Location | Menu Items |
 |-----------------|------------|
 | Empty space | Barracks (Up), Factory (Right), Harvester (Down), Range (Left) |
-| Player Barracks | Infantry (Up) |
+| Player Barracks | Marine (Up) |
 | Player Factory | Tank (Up) |
-| Player Range | Archer (Up) |
+| Player Range | Sniper (Up) |
 
 ## Combat
 
@@ -387,11 +392,11 @@ Harvester buildings generate +10g/second when within 32px of a resource patch ce
 
 | Unit | Position | Team |
 |------|----------|------|
-| Infantry | (50, 60) | 1 |
-| Infantry | (70, 60) | 1 |
+| Marine | (50, 60) | 1 |
+| Marine | (70, 60) | 1 |
 | Tank | (90, 60) | 1 |
-| Archer | (110, 60) | 1 |
-| Archer | (130, 60) | 1 |
+| Sniper | (110, 60) | 1 |
+| Sniper | (130, 60) | 1 |
 
 ### Player Starting Buildings (left side)
 
@@ -404,11 +409,11 @@ Harvester buildings generate +10g/second when within 32px of a resource patch ce
 
 | Unit | Position | Team |
 |------|----------|------|
-| Infantry | (520, 100) | 2 |
-| Infantry | (540, 100) | 2 |
+| Marine | (520, 100) | 2 |
+| Marine | (540, 100) | 2 |
 | Tank | (560, 100) | 2 |
-| Archer | (580, 100) | 2 |
-| Archer | (600, 100) | 2 |
+| Sniper | (580, 100) | 2 |
+| Sniper | (600, 100) | 2 |
 
 ## UI Layout
 

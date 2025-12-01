@@ -30,7 +30,9 @@ type RadialMenu struct {
 	CenterX      int
 	CenterY      int
 	// For unit production, which building is selected
-	TargetBuilding *components.BuildingData
+	TargetBuilding  *components.BuildingData
+	TargetBuildingX float32
+	TargetBuildingY float32
 }
 
 func NewRadialMenu() *RadialMenu {
@@ -47,7 +49,7 @@ var buildingMenuItems = []MenuItem{
 }
 
 var barracksMenuItems = []MenuItem{
-	{Label: "INFANTRY", Cost: 25, UnitType: components.UnitInfantry},
+	{Label: "MARINE", Cost: 25, UnitType: components.UnitMarine},
 }
 
 var factoryMenuItems = []MenuItem{
@@ -55,7 +57,7 @@ var factoryMenuItems = []MenuItem{
 }
 
 var rangeMenuItems = []MenuItem{
-	{Label: "ARCHER", Cost: 35, UnitType: components.UnitArcher},
+	{Label: "SNIPER", Cost: 35, UnitType: components.UnitSniper},
 }
 
 func (m *RadialMenu) OpenBuildingMenu(centerX, centerY int) {
@@ -68,10 +70,12 @@ func (m *RadialMenu) OpenBuildingMenu(centerX, centerY int) {
 	m.TargetBuilding = nil
 }
 
-func (m *RadialMenu) OpenUnitMenu(centerX, centerY int, building *components.BuildingData) {
+func (m *RadialMenu) OpenUnitMenu(centerX, centerY int, building *components.BuildingData, bx, by float32) {
 	m.Active = true
 	m.Type = MenuUnit
 	m.TargetBuilding = building
+	m.TargetBuildingX = bx
+	m.TargetBuildingY = by
 	m.SelectedIdx = -1
 	m.CenterX = centerX
 	m.CenterY = centerY

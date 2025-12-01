@@ -1,18 +1,25 @@
 package game
 
 import (
+	"sync"
+
 	p8 "github.com/drpaneas/pigo8"
 	"github.com/yohamta/donburi"
 	"github.com/yohamta/donburi/filter"
 
 	"retro/components"
-	"retro/debug"
+	"retro/game/netcmd"
 	"retro/input"
 )
 
 const (
 	MapWidth  = 640 // 4 screens wide
 	MapHeight = 288 // 2 screens tall
+
+	// Memory pool limits (GBA-style fixed allocation)
+	MaxUnits     = 200
+	MaxBuildings = 50
+	MaxResources = 20
 )
 
 type GameState int
@@ -38,16 +45,25 @@ type RtsGame struct {
 	Gold       int
 	State      GameState
 	frameCount int
+
+	// Command queue for lockstep (processed in Update)
+	cmdQueue   []netcmd.Command
+	cmdQueueMu sync.Mutex
+
+	// Network ID tracking
+	nextNetId int
+	unitsByNetId map[int]*donburi.Entry
 }
 
 func NewRtsGame() *RtsGame {
 	return &RtsGame{
-		Input:     &input.State{},
-		Cursor:    NewCursor(80, 72),
-		Camera:    NewCamera(MapWidth, MapHeight),
-		Selection: NewSelection(),
-		Menu:      NewRadialMenu(),
-		Gold:      500,
+		Input:        &input.State{},
+		Cursor:       NewCursor(80, 72),
+		Camera:       NewCamera(MapWidth, MapHeight),
+		Selection:    NewSelection(),
+		Menu:         NewRadialMenu(),
+		Gold:         500,
+		unitsByNetId: make(map[int]*donburi.Entry),
 	}
 }
 
@@ -55,8 +71,28 @@ func (g *RtsGame) SelectQuery() *donburi.Query {
 	return g.selectQuery
 }
 
+// QueueCommand adds a command to be processed in the next Update (thread-safe)
+func (g *RtsGame) QueueCommand(cmd netcmd.Command) {
+	g.cmdQueueMu.Lock()
+	g.cmdQueue = append(g.cmdQueue, cmd)
+	g.cmdQueueMu.Unlock()
+}
+
+func (g *RtsGame) processCommandQueue() {
+	g.cmdQueueMu.Lock()
+	cmds := g.cmdQueue
+	g.cmdQueue = nil
+	g.cmdQueueMu.Unlock()
+
+	for _, cmd := range cmds {
+		g.ExecuteCommand(cmd)
+	}
+}
+
 func (g *RtsGame) Init() {
 	g.World = donburi.NewWorld()
+	g.nextNetId = 0
+	g.unitsByNetId = make(map[int]*donburi.Entry)
 
 	g.unitQuery = donburi.NewQuery(filter.Contains(
 		components.Position,
@@ -80,6 +116,9 @@ func (g *RtsGame) Init() {
 		components.Resource,
 	))
 
+	// Pre-allocate entity pools (GBA-style fixed memory)
+	g.initPools()
+
 	// Spawn resource patches (spread across 640x288 map)
 	g.spawnResource(80, 100)   // Near player base
 	g.spawnResource(200, 60)   // Player expansion
@@ -93,45 +132,95 @@ func (g *RtsGame) Init() {
 	g.spawnBuilding(20, 110, 1, components.BuildingFactory)
 
 	// Spawn player units (team 1) - left side
-	g.spawnUnit(50, 60, 1, components.UnitInfantry)
-	g.spawnUnit(70, 60, 1, components.UnitInfantry)
+	g.spawnUnit(50, 60, 1, components.UnitMarine)
+	g.spawnUnit(70, 60, 1, components.UnitMarine)
 	g.spawnUnit(90, 60, 1, components.UnitTank)
-	g.spawnUnit(110, 60, 1, components.UnitArcher)
-	g.spawnUnit(130, 60, 1, components.UnitArcher)
+	g.spawnUnit(110, 60, 1, components.UnitSniper)
+	g.spawnUnit(130, 60, 1, components.UnitSniper)
 
 	// Enemy units (team 2) - right side
-	g.spawnUnit(520, 100, 2, components.UnitInfantry)
-	g.spawnUnit(540, 100, 2, components.UnitInfantry)
+	g.spawnUnit(520, 100, 2, components.UnitMarine)
+	g.spawnUnit(540, 100, 2, components.UnitMarine)
 	g.spawnUnit(560, 100, 2, components.UnitTank)
-	g.spawnUnit(580, 100, 2, components.UnitArcher)
-	g.spawnUnit(600, 100, 2, components.UnitArcher)
+	g.spawnUnit(580, 100, 2, components.UnitSniper)
+	g.spawnUnit(600, 100, 2, components.UnitSniper)
+
+}
+
+func (g *RtsGame) initPools() {
+	// Pre-allocate unit pool
+	for i := 0; i < MaxUnits; i++ {
+		entity := g.World.Create(
+			components.Position,
+			components.Selectable,
+			components.Unit,
+			components.Target,
+		)
+		entry := g.World.Entry(entity)
+		components.Unit.SetValue(entry, components.UnitData{Active: false})
+	}
+
+	// Pre-allocate building pool
+	for i := 0; i < MaxBuildings; i++ {
+		entity := g.World.Create(
+			components.Position,
+			components.Selectable,
+			components.Building,
+		)
+		entry := g.World.Entry(entity)
+		components.Building.SetValue(entry, components.BuildingData{Active: false})
+	}
+
+	// Pre-allocate resource pool
+	for i := 0; i < MaxResources; i++ {
+		entity := g.World.Create(
+			components.Position,
+			components.Resource,
+		)
+		entry := g.World.Entry(entity)
+		components.Resource.SetValue(entry, components.ResourceData{Active: false})
+	}
 }
 
 func (g *RtsGame) spawnUnit(x, y float32, team int, unitType components.UnitType) donburi.Entity {
-	entity := g.World.Create(
-		components.Position,
-		components.Selectable,
-		components.Unit,
-		components.Target,
-	)
-	entry := g.World.Entry(entity)
+	// Find inactive slot in pool
+	var entry *donburi.Entry
+	g.unitQuery.Each(g.World, func(e *donburi.Entry) {
+		if entry != nil {
+			return
+		}
+		unit := components.Unit.Get(e)
+		if !unit.Active {
+			entry = e
+		}
+	})
 
-	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
-	components.Selectable.SetValue(entry, components.SelectableData{Selected: false})
-	components.Target.SetValue(entry, components.TargetData{Active: false})
+	if entry == nil {
+		panic("unit pool exhausted!")
+	}
 
 	// Stats based on unit type
 	var speed, damage, atkRange, health, atkCooldown float32
 	switch unitType {
-	case components.UnitInfantry:
+	case components.UnitMarine:
 		speed, damage, atkRange, health, atkCooldown = 0.6, 5, 10, 30, 1.0
 	case components.UnitTank:
 		speed, damage, atkRange, health, atkCooldown = 0.3, 15, 30, 80, 1.5
-	case components.UnitArcher:
+	case components.UnitSniper:
 		speed, damage, atkRange, health, atkCooldown = 0.5, 8, 40, 20, 0.8
 	}
 
+	// Assign network ID
+	netId := g.nextNetId
+	g.nextNetId++
+
+	// Activate and configure
+	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
+	components.Selectable.SetValue(entry, components.SelectableData{Selected: false})
+	components.Target.SetValue(entry, components.TargetData{Active: false})
 	components.Unit.SetValue(entry, components.UnitData{
+		Active:         true,
+		NetId:          netId,
 		Team:           team,
 		Type:           unitType,
 		Speed:          speed,
@@ -142,54 +231,79 @@ func (g *RtsGame) spawnUnit(x, y float32, team int, unitType components.UnitType
 		AttackCooldown: atkCooldown,
 	})
 
-	return entity
+	// Register in lookup map
+	g.unitsByNetId[netId] = entry
+
+	return entry.Entity()
 }
 
 func (g *RtsGame) spawnBuilding(x, y float32, team int, buildingType components.BuildingType) donburi.Entity {
-	entity := g.World.Create(
-		components.Position,
-		components.Selectable,
-		components.Building,
-	)
-	entry := g.World.Entry(entity)
+	// Find inactive slot in pool
+	var entry *donburi.Entry
+	g.buildingQuery.Each(g.World, func(e *donburi.Entry) {
+		if entry != nil {
+			return
+		}
+		building := components.Building.Get(e)
+		if !building.Active {
+			entry = e
+		}
+	})
 
-	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
-	components.Selectable.SetValue(entry, components.SelectableData{Selected: false})
+	if entry == nil {
+		panic("building pool exhausted!")
+	}
 
 	var produceTime float32
 	switch buildingType {
 	case components.BuildingBarracks:
-		produceTime = 3.0 // 3 seconds per infantry
+		produceTime = 3.0
 	case components.BuildingFactory:
-		produceTime = 5.0 // 5 seconds per tank
+		produceTime = 5.0
 	case components.BuildingRange:
-		produceTime = 4.0 // 4 seconds per archer
+		produceTime = 4.0
 	}
 
+	// Activate and configure
+	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
+	components.Selectable.SetValue(entry, components.SelectableData{Selected: false})
 	components.Building.SetValue(entry, components.BuildingData{
+		Active:      true,
 		Type:        buildingType,
 		Team:        team,
 		ProduceTime: produceTime,
 	})
 
-	return entity
+	return entry.Entity()
 }
 
 func (g *RtsGame) spawnResource(x, y float32) donburi.Entity {
-	entity := g.World.Create(
-		components.Position,
-		components.Resource,
-	)
-	entry := g.World.Entry(entity)
+	// Find inactive slot in pool
+	var entry *donburi.Entry
+	g.resourceQuery.Each(g.World, func(e *donburi.Entry) {
+		if entry != nil {
+			return
+		}
+		resource := components.Resource.Get(e)
+		if !resource.Active {
+			entry = e
+		}
+	})
 
+	if entry == nil {
+		panic("resource pool exhausted!")
+	}
+
+	// Activate and configure
 	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
-	components.Resource.SetValue(entry, components.ResourceData{Amount: 1000})
+	components.Resource.SetValue(entry, components.ResourceData{Active: true, Amount: 1000})
 
-	return entity
+	return entry.Entity()
 }
 
 func (g *RtsGame) Update() {
 	g.Input.Update()
+	g.processCommandQueue()
 
 	// Handle pigo8 restart
 	if p8.Restart {
@@ -197,7 +311,6 @@ func (g *RtsGame) Update() {
 		g.Gold = 500
 		g.State = StatePlaying
 		g.Init()
-		debug.Log("Game restarted")
 		return
 	}
 
@@ -213,7 +326,6 @@ func (g *RtsGame) Update() {
 		// A = save current view to selected quadrant
 		if g.Input.APressed() && g.Camera.JumpSelection >= 0 {
 			g.Camera.SaveBookmark(g.Camera.JumpSelection)
-			debug.Log("Saved bookmark %d", g.Camera.JumpSelection+1)
 			g.Camera.JumpGridActive = false
 			g.Camera.JumpSelection = -1
 			return
@@ -240,6 +352,10 @@ func (g *RtsGame) Update() {
 	} else {
 		// Cursor and camera
 		g.Cursor.Update(g.Input, MapWidth, MapHeight, g.Camera.X, g.Camera.Y)
+		// Only snap when not actively moving cursor
+		if !g.Input.Up && !g.Input.Down && !g.Input.Left && !g.Input.Right {
+			g.snapCursorToUnit()
+		}
 		g.Camera.Update(g.Cursor.X, g.Cursor.Y)
 
 		// Selection logic
@@ -264,8 +380,17 @@ func (g *RtsGame) Update() {
 
 	// Unit movement toward targets
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
-		pos := components.Position.Get(entry)
 		unit := components.Unit.Get(entry)
+		if !unit.Active {
+			return
+		}
+
+		// Stop movement while engaging enemy
+		if unit.Engaging {
+			return
+		}
+
+		pos := components.Position.Get(entry)
 		target := components.Target.Get(entry)
 
 		if !target.Active {
@@ -292,63 +417,178 @@ func (g *RtsGame) Update() {
 }
 
 func (g *RtsGame) handleSelection() {
-	// Cycle groups: tap L (quick press+release without A/B)
+	// === LOCAL-ONLY (UI/selection - no server roundtrip) ===
+
+	// Cycle groups: tap L
 	if g.Input.LTapped() {
 		g.Selection.CycleGroup()
 		g.Selection.SelectGroup(g.World, g.selectQuery)
-		debug.Log("Cycle group -> %d", g.Selection.CurrentGroup)
 	}
 
 	// Assign to group 1: hold L + press A
 	if g.Input.LHeld() && g.Input.APressed() {
 		g.Selection.AssignToGroup1(g.World, g.selectQuery)
-		debug.Log("Assigned %d units to group 1", len(g.Selection.Group1))
 	}
 
 	// Assign to group 2: hold L + press B
 	if g.Input.LHeld() && g.Input.BPressed() {
 		g.Selection.AssignToGroup2(g.World, g.selectQuery)
-		debug.Log("Assigned %d units to group 2", len(g.Selection.Group2))
 	}
 
-	// Box select release
+	// Box/point select
 	if g.Cursor.BoxSelectReleased {
 		x1, y1, x2, y2 := g.Cursor.GetBoxSelectBounds()
+		g.Selection.DeselectAll(g.World, g.selectQuery)
 		if x2-x1 > 4 || y2-y1 > 4 {
-			// Box select
-			g.Selection.DeselectAll(g.World, g.selectQuery)
-			count := g.Selection.SelectInBox(g.World, g.selectQuery, x1, y1, x2, y2)
-			debug.Log("Box selected %d units", count)
+			g.Selection.SelectInBox(g.World, g.selectQuery, x1, y1, x2, y2)
 		} else {
-			// Point select
-			g.Selection.DeselectAll(g.World, g.selectQuery)
-			name := g.Selection.SelectAtPoint(g.World, g.selectQuery, g.Cursor.X, g.Cursor.Y)
-			if name != "" {
-				debug.Log("Selected %s", name)
-			}
+			g.Selection.SelectAtPoint(g.World, g.selectQuery, g.Cursor.X, g.Cursor.Y)
 		}
 	}
 
-	// Attack-move or set rally: B
+	// === SERVER-AUTHORITATIVE (game state - lockstep) ===
+
+	// Move or rally: B
 	if g.Input.BPressed() && !g.Input.LHeld() {
-		// Check if a building is selected
 		buildingSelected := false
 		g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
+			building := components.Building.Get(entry)
+			if !building.Active {
+				return
+			}
 			sel := components.Selectable.Get(entry)
 			if sel.Selected {
-				building := components.Building.Get(entry)
-				building.RallyX = g.Cursor.X
-				building.RallyY = g.Cursor.Y
-				building.RallySet = true
 				buildingSelected = true
-				debug.Log("Rally point set at %.0f,%.0f", g.Cursor.X, g.Cursor.Y)
 			}
 		})
 
-		if !buildingSelected {
-			g.Selection.CommandSelectedTo(g.World, g.selectQuery, g.Cursor.X, g.Cursor.Y)
-			debug.Log("Attack-move to %.0f,%.0f", g.Cursor.X, g.Cursor.Y)
+		if buildingSelected {
+			netcmd.Rally(g.Cursor.X, g.Cursor.Y)
+		} else {
+			// Capture selected unit IDs at command time
+			unitIds := g.getSelectedUnitIds()
+			if len(unitIds) > 0 {
+				netcmd.Move(g.Cursor.X, g.Cursor.Y, unitIds)
+			}
 		}
+	}
+}
+
+func (g *RtsGame) getSelectedUnitIds() []int {
+	var ids []int
+	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
+		unit := components.Unit.Get(entry)
+		if !unit.Active || unit.Team != 1 {
+			return
+		}
+		sel := components.Selectable.Get(entry)
+		if sel.Selected {
+			ids = append(ids, unit.NetId)
+		}
+	})
+	return ids
+}
+
+// ExecuteCommand handles commands received from the server (lockstep)
+func (g *RtsGame) ExecuteCommand(cmd netcmd.Command) {
+	switch cmd.Type {
+	case netcmd.CmdCycleGroup:
+		g.Selection.CycleGroup()
+		g.Selection.SelectGroup(g.World, g.selectQuery)
+
+	case netcmd.CmdAssignGroup:
+		group := int(cmd.Data["group"].(float64))
+		if group == 1 {
+			g.Selection.AssignToGroup1(g.World, g.selectQuery)
+		} else {
+			g.Selection.AssignToGroup2(g.World, g.selectQuery)
+		}
+
+	case netcmd.CmdSelectGroup:
+		// Not used yet but here for completeness
+		g.Selection.SelectGroup(g.World, g.selectQuery)
+
+	case netcmd.CmdSelect:
+		x := float32(cmd.Data["x"].(float64))
+		y := float32(cmd.Data["y"].(float64))
+		g.Selection.DeselectAll(g.World, g.selectQuery)
+		g.Selection.SelectAtPoint(g.World, g.selectQuery, x, y)
+
+	case netcmd.CmdBoxSelect:
+		x1 := float32(cmd.Data["x1"].(float64))
+		y1 := float32(cmd.Data["y1"].(float64))
+		x2 := float32(cmd.Data["x2"].(float64))
+		y2 := float32(cmd.Data["y2"].(float64))
+		g.Selection.DeselectAll(g.World, g.selectQuery)
+		g.Selection.SelectInBox(g.World, g.selectQuery, x1, y1, x2, y2)
+
+	case netcmd.CmdMove:
+		x := float32(cmd.Data["x"].(float64))
+		y := float32(cmd.Data["y"].(float64))
+		unitIdsRaw := cmd.Data["units"].([]any)
+		for _, idRaw := range unitIdsRaw {
+			netId := int(idRaw.(float64))
+			entry, ok := g.unitsByNetId[netId]
+			if ok && entry.Valid() && entry.HasComponent(components.Target) {
+				target := components.Target.Get(entry)
+				target.X = x
+				target.Y = y
+				target.Active = true
+			}
+		}
+
+	case netcmd.CmdRally:
+		x := float32(cmd.Data["x"].(float64))
+		y := float32(cmd.Data["y"].(float64))
+		g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
+			building := components.Building.Get(entry)
+			if !building.Active {
+				return
+			}
+			sel := components.Selectable.Get(entry)
+			if sel.Selected {
+				building.RallyX = x
+				building.RallyY = y
+				building.RallySet = true
+			}
+		})
+
+	case netcmd.CmdBuild:
+		cost := int(cmd.Data["cost"].(float64))
+		if g.Gold < cost {
+			return // Not enough gold - reject command
+		}
+		g.Gold -= cost
+		x := float32(cmd.Data["x"].(float64))
+		y := float32(cmd.Data["y"].(float64))
+		buildingType := components.BuildingType(cmd.Data["building_type"].(float64))
+		g.spawnBuilding(x, y, 1, buildingType)
+
+	case netcmd.CmdProduce:
+		cost := int(cmd.Data["cost"].(float64))
+		if g.Gold < cost {
+			return // Not enough gold - reject command
+		}
+		g.Gold -= cost
+		unitType := components.UnitType(cmd.Data["unit_type"].(float64))
+		bx := float32(cmd.Data["bx"].(float64))
+		by := float32(cmd.Data["by"].(float64))
+		// Find building by position and queue production
+		g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
+			building := components.Building.Get(entry)
+			if !building.Active || building.Team != 1 {
+				return
+			}
+			pos := components.Position.Get(entry)
+			if pos.X == bx && pos.Y == by {
+				building.QueueCount++
+				if !building.Producing {
+					building.Producing = true
+					building.ProduceType = unitType
+					building.ProduceTimer = 0
+				}
+			}
+		})
 	}
 }
 
@@ -358,27 +598,31 @@ func (g *RtsGame) openContextMenu() {
 
 	// Check if cursor is over a building
 	var foundBuilding *components.BuildingData
+	var buildingX, buildingY float32
 	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
 		if foundBuilding != nil {
 			return
 		}
-		pos := components.Position.Get(entry)
 		building := components.Building.Get(entry)
+		if !building.Active {
+			return
+		}
+		pos := components.Position.Get(entry)
 
 		// Buildings are 16x16
 		if g.Cursor.X >= pos.X && g.Cursor.X <= pos.X+16 &&
 			g.Cursor.Y >= pos.Y && g.Cursor.Y <= pos.Y+16 &&
 			building.Team == 1 { // Only player buildings
 			foundBuilding = building
+			buildingX = pos.X
+			buildingY = pos.Y
 		}
 	})
 
 	if foundBuilding != nil {
-		g.Menu.OpenUnitMenu(screenX, screenY, foundBuilding)
-		debug.Log("Opened unit menu")
+		g.Menu.OpenUnitMenu(screenX, screenY, foundBuilding, buildingX, buildingY)
 	} else {
 		g.Menu.OpenBuildingMenu(screenX, screenY)
-		debug.Log("Opened building menu")
 	}
 }
 
@@ -391,20 +635,11 @@ func (g *RtsGame) handleMenuInput() {
 		item := g.Menu.GetSelectedItem()
 		if item != nil && item.Cost <= g.Gold {
 			if g.Menu.Type == MenuBuilding {
-				// Place building at cursor
-				g.Gold -= item.Cost
-				g.spawnBuilding(g.Cursor.X, g.Cursor.Y, 1, item.BuildingType)
-				debug.Log("Built %s for %dg", item.Label, item.Cost)
+				// Send build command with cost (validated/deducted on execute)
+				netcmd.Build(int(item.BuildingType), g.Cursor.X, g.Cursor.Y, item.Cost)
 			} else if g.Menu.Type == MenuUnit && g.Menu.TargetBuilding != nil {
-				// Queue unit production
-				g.Gold -= item.Cost
-				g.Menu.TargetBuilding.QueueCount++
-				if !g.Menu.TargetBuilding.Producing {
-					g.Menu.TargetBuilding.Producing = true
-					g.Menu.TargetBuilding.ProduceType = item.UnitType
-					g.Menu.TargetBuilding.ProduceTimer = 0
-				}
-				debug.Log("Queued %s (%d in queue)", item.Label, g.Menu.TargetBuilding.QueueCount)
+				// Send produce command with building position (validated/deducted on execute)
+				netcmd.Produce(int(item.UnitType), item.Cost, g.Menu.TargetBuildingX, g.Menu.TargetBuildingY)
 			}
 		}
 		g.Menu.Close()
@@ -413,8 +648,11 @@ func (g *RtsGame) handleMenuInput() {
 
 func (g *RtsGame) updateProduction() {
 	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
-		pos := components.Position.Get(entry)
 		building := components.Building.Get(entry)
+		if !building.Active {
+			return
+		}
+		pos := components.Position.Get(entry)
 
 		if !building.Producing || building.QueueCount <= 0 {
 			return
@@ -445,7 +683,6 @@ func (g *RtsGame) updateProduction() {
 				})
 			}
 
-			debug.Log("Produced unit")
 
 			// Decrease queue
 			building.QueueCount--
@@ -466,7 +703,7 @@ const (
 func (g *RtsGame) updateIncome() {
 	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
 		building := components.Building.Get(entry)
-		if building.Type != components.BuildingHarvester {
+		if !building.Active || building.Type != components.BuildingHarvester {
 			return
 		}
 		if building.Team != 1 { // Only player harvesters
@@ -480,7 +717,8 @@ func (g *RtsGame) updateIncome() {
 		// Check if near a resource patch
 		building.NearPatch = false
 		g.resourceQuery.Each(g.World, func(rEntry *donburi.Entry) {
-			if building.NearPatch {
+			resource := components.Resource.Get(rEntry)
+			if !resource.Active || building.NearPatch {
 				return
 			}
 			rPos := components.Position.Get(rEntry)
@@ -503,7 +741,6 @@ func (g *RtsGame) updateIncome() {
 			if building.IncomeTimer >= 1.0 {
 				g.Gold += IncomePerSecond
 				building.IncomeTimer = 0
-				debug.Log("+%dg from harvester", IncomePerSecond)
 			}
 		}
 	})
@@ -515,18 +752,13 @@ func (g *RtsGame) updateCombat() {
 	// Player units attack enemies
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
 		unit := components.Unit.Get(entry)
-		if unit.Team != 1 { // Only player units attack
+		if !unit.Active || unit.Team != 1 { // Only active player units attack
 			return
 		}
 
 		// Tick down attack timer
 		if unit.AttackTimer > 0 {
 			unit.AttackTimer -= dt
-		}
-
-		// Can't attack yet
-		if unit.AttackTimer > 0 {
-			return
 		}
 
 		pos := components.Position.Get(entry)
@@ -542,7 +774,7 @@ func (g *RtsGame) updateCombat() {
 				return
 			}
 			enemyUnit := components.Unit.Get(enemyEntry)
-			if enemyUnit.Team == 1 { // Skip allies
+			if !enemyUnit.Active || enemyUnit.Team == 1 { // Skip inactive and allies
 				return
 			}
 
@@ -560,50 +792,76 @@ func (g *RtsGame) updateCombat() {
 			}
 		})
 
-		// Attack if target found
+		// Update engaging state based on whether enemy is in range
 		if targetEntry != nil {
-			targetUnit := components.Unit.Get(targetEntry)
-			targetUnit.Health -= unit.Damage
-			unit.AttackTimer = unit.AttackCooldown
-
-			// Stop moving while attacking
-			if entry.HasComponent(components.Target) {
-				target := components.Target.Get(entry)
-				target.Active = false
+			unit.Engaging = true
+			// Attack if cooldown ready
+			if unit.AttackTimer <= 0 {
+				targetUnit := components.Unit.Get(targetEntry)
+				targetUnit.Health -= unit.Damage
+				unit.AttackTimer = unit.AttackCooldown
 			}
+		} else {
+			// No enemy in range - clear engaging, resume movement
+			unit.Engaging = false
 		}
 	})
 }
 
 func (g *RtsGame) removeDeadUnits() {
-	var toRemove []donburi.Entity
+	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
+		unit := components.Unit.Get(entry)
+		if unit.Active && unit.Health <= 0 {
+			unit.Active = false // Return to pool
+		}
+	})
+}
+
+const cursorSnapRadius float32 = 12
+
+func (g *RtsGame) snapCursorToUnit() {
+	var closest *donburi.Entry
+	var closestDistSq float32 = cursorSnapRadius * cursorSnapRadius
 
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
 		unit := components.Unit.Get(entry)
-		if unit.Health <= 0 {
-			toRemove = append(toRemove, entry.Entity())
+		if !unit.Active || unit.Team != 1 { // Only snap to player units
+			return
+		}
+
+		pos := components.Position.Get(entry)
+		centerX := pos.X + 4
+		centerY := pos.Y + 4
+
+		dx := g.Cursor.X - centerX
+		dy := g.Cursor.Y - centerY
+		distSq := dx*dx + dy*dy
+
+		if distSq < closestDistSq {
+			closestDistSq = distSq
+			closest = entry
 		}
 	})
 
-	for _, entity := range toRemove {
-		g.World.Remove(entity)
-		debug.Log("Unit destroyed")
+	if closest != nil {
+		pos := components.Position.Get(closest)
+		g.Cursor.X = pos.X + 4
+		g.Cursor.Y = pos.Y + 4
 	}
 }
 
 func (g *RtsGame) checkVictory() {
-	// Check if any enemy units remain
+	// Check if any active enemy units remain
 	enemyCount := 0
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
 		unit := components.Unit.Get(entry)
-		if unit.Team != 1 {
+		if unit.Active && unit.Team != 1 {
 			enemyCount++
 		}
 	})
 
 	if enemyCount == 0 {
 		g.State = StateVictory
-		debug.Log("VICTORY!")
 	}
 }
 
@@ -625,6 +883,10 @@ func (g *RtsGame) Draw() {
 
 	// Draw resource patches
 	g.resourceQuery.Each(g.World, func(entry *donburi.Entry) {
+		resource := components.Resource.Get(entry)
+		if !resource.Active {
+			return
+		}
 		pos := components.Position.Get(entry)
 		sx := int(pos.X - camX)
 		sy := int(pos.Y - camY)
@@ -639,9 +901,12 @@ func (g *RtsGame) Draw() {
 
 	// Draw buildings
 	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
+		building := components.Building.Get(entry)
+		if !building.Active {
+			return
+		}
 		pos := components.Position.Get(entry)
 		sel := components.Selectable.Get(entry)
-		building := components.Building.Get(entry)
 
 		sx := int(pos.X - camX)
 		sy := int(pos.Y - camY)
@@ -694,10 +959,13 @@ func (g *RtsGame) Draw() {
 		if !entry.HasComponent(components.Unit) {
 			return
 		}
+		unit := components.Unit.Get(entry)
+		if !unit.Active {
+			return
+		}
 
 		pos := components.Position.Get(entry)
 		sel := components.Selectable.Get(entry)
-		unit := components.Unit.Get(entry)
 
 		sx := int(pos.X - camX)
 		sy := int(pos.Y - camY)
@@ -756,13 +1024,25 @@ func (g *RtsGame) Draw() {
 	// Cursor position
 	p8.Print("Cur: "+itoa(int(g.Cursor.X))+","+itoa(int(g.Cursor.Y)), 2, 10)
 
-	// Entity count and estimated game data
+	// Entity count and estimated game data (only active entities)
 	unitCount := 0
 	buildingCount := 0
 	resourceCount := 0
-	g.unitQuery.Each(g.World, func(entry *donburi.Entry) { unitCount++ })
-	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) { buildingCount++ })
-	g.resourceQuery.Each(g.World, func(entry *donburi.Entry) { resourceCount++ })
+	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
+		if components.Unit.Get(entry).Active {
+			unitCount++
+		}
+	})
+	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
+		if components.Building.Get(entry).Active {
+			buildingCount++
+		}
+	})
+	g.resourceQuery.Each(g.World, func(entry *donburi.Entry) {
+		if components.Resource.Get(entry).Active {
+			resourceCount++
+		}
+	})
 
 	// Estimated bytes: Unit ~60B, Building ~50B, Resource ~12B + ECS overhead ~100B/entity
 	gameBytes := unitCount*160 + buildingCount*150 + resourceCount*112
@@ -770,10 +1050,6 @@ func (g *RtsGame) Draw() {
 	p8.Print("Ent: "+itoa(unitCount+buildingCount+resourceCount), 2, 18)
 	p8.Print("~"+itoa(gameBytes)+"B", 2, 26)
 
-	if g.frameCount%300 == 0 { // Log every 5 seconds
-		debug.Log("Entities: %d units, %d buildings, %d resources = ~%d bytes",
-			unitCount, buildingCount, resourceCount, gameBytes)
-	}
 	g.frameCount++
 
 	// Gold display
@@ -785,14 +1061,21 @@ func (g *RtsGame) Draw() {
 
 	// Add resources (yellow)
 	g.resourceQuery.Each(g.World, func(entry *donburi.Entry) {
+		resource := components.Resource.Get(entry)
+		if !resource.Active {
+			return
+		}
 		pos := components.Position.Get(entry)
 		minimapDots = append(minimapDots, MinimapDot{X: pos.X + 8, Y: pos.Y + 8, Color: 10, Size: 1})
 	})
 
 	// Add buildings
 	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
-		pos := components.Position.Get(entry)
 		building := components.Building.Get(entry)
+		if !building.Active {
+			return
+		}
+		pos := components.Position.Get(entry)
 		color := 8 // Red for player
 		if building.Team == 2 {
 			color = 12 // Blue for enemy
@@ -802,8 +1085,11 @@ func (g *RtsGame) Draw() {
 
 	// Add units
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
-		pos := components.Position.Get(entry)
 		unit := components.Unit.Get(entry)
+		if !unit.Active {
+			return
+		}
+		pos := components.Position.Get(entry)
 		color := 8 // Red for player
 		if unit.Team == 2 {
 			color = 12 // Blue for enemy
@@ -835,12 +1121,6 @@ func (g *RtsGame) Draw() {
 		p8.Print("All enemies defeated", 32, 75)
 	}
 
-	// Debug messages
-	msgs := debug.GetMessages()
-	for i, msg := range msgs {
-		p8.Color(6)
-		p8.Print(msg, 2, ScreenH-8-(len(msgs)-1-i)*8)
-	}
 }
 
 func itoa(n int) string {
