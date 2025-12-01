@@ -3,6 +3,7 @@ package game
 import (
 	"github.com/yohamta/donburi"
 	"retro/components"
+	"retro/game/netcmd"
 )
 
 const (
@@ -21,8 +22,8 @@ type Selection struct {
 func NewSelection() *Selection {
 	return &Selection{
 		CurrentGroup: GroupNone,
-		Group1:       make([]donburi.Entity, 0),
-		Group2:       make([]donburi.Entity, 0),
+		Group1:       make([]donburi.Entity, 0, MaxUnits),
+		Group2:       make([]donburi.Entity, 0, MaxUnits),
 	}
 }
 
@@ -67,9 +68,9 @@ func (s *Selection) SelectGroup(world donburi.World, query *donburi.Query) {
 	case Group2:
 		group = s.Group2
 	case GroupAll:
-		// Select all player units
+		// Select all local team units
 		query.Each(world, func(entry *donburi.Entry) {
-			if !isPlayerTeam(entry) {
+			if !isLocalTeam(entry) {
 				return
 			}
 			sel := components.Selectable.Get(entry)
@@ -91,18 +92,18 @@ func (s *Selection) SelectGroup(world donburi.World, query *donburi.Query) {
 const (
 	unitSize           float32 = 8
 	maxSelectionRadius float32 = 12
-	playerTeam                 = 1
 )
 
-// isPlayerTeam returns true if the entity belongs to the player (team 1) and is active
-func isPlayerTeam(entry *donburi.Entry) bool {
+// isLocalTeam returns true if the entity belongs to the local player's team and is active
+func isLocalTeam(entry *donburi.Entry) bool {
+	localTeam := netcmd.GetLocalTeam()
 	if entry.HasComponent(components.Unit) {
 		unit := components.Unit.Get(entry)
-		return unit.Active && unit.Team == playerTeam
+		return unit.Active && unit.Team == localTeam
 	}
 	if entry.HasComponent(components.Building) {
 		building := components.Building.Get(entry)
-		return building.Active && building.Team == playerTeam
+		return building.Active && building.Team == localTeam
 	}
 	return false
 }
@@ -144,7 +145,7 @@ func (s *Selection) SelectAtPoint(world donburi.World, query *donburi.Query, x, 
 		if directHit != nil {
 			return
 		}
-		if !isPlayerTeam(entry) {
+		if !isLocalTeam(entry) {
 			return
 		}
 		pos := components.Position.Get(entry)
@@ -163,7 +164,7 @@ func (s *Selection) SelectAtPoint(world donburi.World, query *donburi.Query, x, 
 	closestDistSq := maxSelectionRadius * maxSelectionRadius
 
 	query.Each(world, func(entry *donburi.Entry) {
-		if !isPlayerTeam(entry) {
+		if !isLocalTeam(entry) {
 			return
 		}
 		pos := components.Position.Get(entry)
@@ -190,7 +191,7 @@ func (s *Selection) SelectAtPoint(world donburi.World, query *donburi.Query, x, 
 func (s *Selection) SelectInBox(world donburi.World, query *donburi.Query, x1, y1, x2, y2 float32) int {
 	count := 0
 	query.Each(world, func(entry *donburi.Entry) {
-		if !isPlayerTeam(entry) {
+		if !isLocalTeam(entry) {
 			return
 		}
 		pos := components.Position.Get(entry)
@@ -215,7 +216,7 @@ func (s *Selection) DeselectAll(world donburi.World, query *donburi.Query) {
 
 func (s *Selection) CommandSelectedTo(world donburi.World, query *donburi.Query, x, y float32) {
 	query.Each(world, func(entry *donburi.Entry) {
-		if !isPlayerTeam(entry) {
+		if !isLocalTeam(entry) {
 			return
 		}
 		sel := components.Selectable.Get(entry)

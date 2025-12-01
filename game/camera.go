@@ -26,6 +26,19 @@ func NewCamera(mapW, mapH float32) *Camera {
 	}
 }
 
+// SetStartPosition sets camera to team's starting area
+func (c *Camera) SetStartPosition(team int) {
+	if team == 2 {
+		// Team 2: right side of map
+		c.X = c.MapW - ScreenW
+		c.Y = 0
+	} else {
+		// Team 1: left side of map (default)
+		c.X = 0
+		c.Y = 0
+	}
+}
+
 func (c *Camera) Update(cursorX, cursorY float32) {
 	// Convert cursor to screen space
 	screenX := cursorX - c.X

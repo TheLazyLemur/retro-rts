@@ -11,6 +11,7 @@ const (
 	CmdRally       = "rally"
 	CmdBuild       = "build"
 	CmdProduce     = "produce"
+	CmdTeamAssign  = "team_assign"
 )
 
 type Command struct {
@@ -18,10 +19,21 @@ type Command struct {
 	Data map[string]any `json:"data,omitempty"`
 }
 
-var playerID string
+var (
+	playerID  string
+	localTeam int = 1 // Default to team 1 for single-player
+)
 
 func SetPlayerID(id string) {
 	playerID = id
+}
+
+func SetLocalTeam(team int) {
+	localTeam = team
+}
+
+func GetLocalTeam() int {
+	return localTeam
 }
 
 func send(cmd Command) {
@@ -83,13 +95,13 @@ func Rally(x, y float32) {
 func Build(buildingType int, x, y float32, cost int) {
 	send(Command{
 		Type: CmdBuild,
-		Data: map[string]any{"building_type": buildingType, "x": x, "y": y, "cost": cost},
+		Data: map[string]any{"building_type": buildingType, "x": x, "y": y, "cost": cost, "team": localTeam},
 	})
 }
 
 func Produce(unitType int, cost int, bx, by float32) {
 	send(Command{
 		Type: CmdProduce,
-		Data: map[string]any{"unit_type": unitType, "cost": cost, "bx": bx, "by": by},
+		Data: map[string]any{"unit_type": unitType, "cost": cost, "bx": bx, "by": by, "team": localTeam},
 	})
 }

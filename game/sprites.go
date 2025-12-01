@@ -315,6 +315,75 @@ type MinimapDot struct {
 	Size  int // 1 for units, 2 for buildings
 }
 
+func DrawProjectile(x, y int, z float32, team int, unitType components.UnitType) {
+	// Adjust y position for arc height (z)
+	drawY := y - int(z)
+
+	switch unitType {
+	case components.UnitMarine:
+		// Small 2x2 bullet
+		if team == 1 {
+			p8.Color(8) // Red
+		} else {
+			p8.Color(12) // Blue
+		}
+		p8.Rectfill(x, drawY, x+1, drawY+1)
+
+	case components.UnitTank:
+		// Larger 3x3 shell with shadow when arcing
+		if z > 2 {
+			// Draw shadow on ground
+			p8.Color(1) // Dark blue (shadow)
+			p8.Rectfill(x, y, x+2, y+1)
+		}
+		// Shell body
+		if team == 1 {
+			p8.Color(9) // Orange for player tank
+		} else {
+			p8.Color(4) // Brown for enemy tank
+		}
+		p8.Rectfill(x, drawY, x+2, drawY+2)
+		// Highlight
+		p8.Color(10) // Yellow
+		p8.Rectfill(x, drawY, x, drawY)
+
+	case components.UnitSniper:
+		// Thin 3x1 tracer
+		if team == 1 {
+			p8.Color(11) // Green tracer for player
+		} else {
+			p8.Color(14) // Pink tracer for enemy
+		}
+		p8.Rectfill(x, drawY, x+2, drawY)
+
+	default:
+		// Fallback
+		p8.Color(7)
+		p8.Rectfill(x, drawY, x+1, drawY+1)
+	}
+}
+
+func DrawExplosion(x, y, radius, timer int) {
+	// Outer ring (orange/yellow, fades first)
+	if timer > 3 {
+		p8.Color(9) // Orange
+		p8.Circ(x, y, radius)
+	}
+
+	// Inner fill (yellow core, shrinks)
+	innerRadius := radius - 2
+	if innerRadius > 0 {
+		p8.Color(10) // Yellow
+		p8.Circfill(x, y, innerRadius)
+	}
+
+	// Hot center (white flash, early frames only)
+	if timer > 6 {
+		p8.Color(7) // White
+		p8.Circfill(x, y, 1)
+	}
+}
+
 func DrawMinimap(camX, camY float32, dots []MinimapDot) {
 	// Background
 	p8.Color(0)

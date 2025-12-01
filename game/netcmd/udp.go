@@ -15,7 +15,11 @@ var (
 	clients    = make(map[string]*net.UDPAddr)
 	clientsMu  sync.RWMutex
 
-	OnConnect    func(playerID string)
+	// Server-side: track player -> team mapping
+	playerTeams   = make(map[string]int)
+	nextTeam      = 1
+
+	OnConnect    func(playerID string, team int)
 	OnDisconnect func(playerID string)
 	OnInput      func(playerID string, cmd Command)
 )
@@ -96,12 +100,41 @@ func handlePacket(pkt Packet, addr *net.UDPAddr) {
 		if isServer {
 			clientsMu.Lock()
 			clients[pkt.PlayerID] = addr
+			// Assign team (1 or 2, max 2 players)
+			team := nextTeam
+			if nextTeam <= 2 {
+				playerTeams[pkt.PlayerID] = team
+				nextTeam++
+			} else {
+				team = 0 // Spectator
+			}
 			clientsMu.Unlock()
-			log.Printf("[UDP] Client connected: %s from %s", pkt.PlayerID, addr)
+
+			log.Printf("[UDP] Client connected: %s from %s (team %d)", pkt.PlayerID, addr, team)
+
+			// Send team assignment back to this client
+			teamPkt := Packet{
+				Type:     "team",
+				PlayerID: pkt.PlayerID,
+				Cmd:      Command{Type: CmdTeamAssign, Data: map[string]any{"team": team}},
+			}
+			data, _ := json.Marshal(teamPkt)
+			conn.WriteToUDP(data, addr)
+
 			if OnConnect != nil {
-				OnConnect(pkt.PlayerID)
+				OnConnect(pkt.PlayerID, team)
 			}
 		}
+
+	case "team":
+		if !isServer {
+			// Client received team assignment
+			if team, ok := pkt.Cmd.Data["team"].(float64); ok {
+				SetLocalTeam(int(team))
+				log.Printf("[UDP] Assigned to team %d", int(team))
+			}
+		}
+
 	case "input":
 		if isServer {
 			// Server: broadcast command to all clients (lockstep)

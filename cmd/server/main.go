@@ -16,8 +16,8 @@ func main() {
 
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
-	netcmd.OnConnect = func(playerID string) {
-		log.Printf("[CONNECT] %s", playerID)
+	netcmd.OnConnect = func(playerID string, team int) {
+		log.Printf("[CONNECT] %s -> Team %d", playerID, team)
 	}
 
 	netcmd.OnInput = func(playerID string, cmd netcmd.Command) {

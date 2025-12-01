@@ -35,6 +35,7 @@ type UnitData struct {
 	AttackCooldown float32 // Time between attacks
 	AttackTimer    float32 // Current cooldown (0 = ready to attack)
 	Engaging       bool    // True when actively attacking (stops movement)
+	MoveOrderFrame int     // Frame when last move order was given (grace period for disengaging)
 }
 
 type TargetData struct {
@@ -73,6 +74,21 @@ type ResourceData struct {
 	Amount int
 }
 
+type ProjectileData struct {
+	Active       bool     // Pool: false = available slot
+	X, Y         float32  // Current position
+	Z            float32  // Height for arc (tank shells)
+	TargetX      float32  // Target position
+	TargetY      float32
+	TargetNetId  int      // Target unit's NetId (for damage on hit)
+	Damage       float32  // Damage to deal on hit
+	Speed        float32  // Movement speed
+	Team         int      // Which team fired this (for coloring)
+	UnitType     UnitType // Which unit type fired (for visuals)
+	Progress     float32  // 0-1 travel progress (for arc calculation)
+	TotalDist    float32  // Total distance to travel
+}
+
 var (
 	Position   = donburi.NewComponentType[PositionData]()
 	Velocity   = donburi.NewComponentType[VelocityData]()
@@ -81,4 +97,5 @@ var (
 	Target     = donburi.NewComponentType[TargetData]()
 	Building   = donburi.NewComponentType[BuildingData]()
 	Resource   = donburi.NewComponentType[ResourceData]()
+	Projectile = donburi.NewComponentType[ProjectileData]()
 )
