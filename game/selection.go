@@ -3,6 +3,7 @@ package game
 import (
 	"github.com/yohamta/donburi"
 	"retro/components"
+	"retro/fixed"
 	"retro/game/netcmd"
 )
 
@@ -139,6 +140,10 @@ func getEntityName(entry *donburi.Entry) string {
 
 // SelectAtPoint selects entity at point, returns name of selected entity or empty string
 func (s *Selection) SelectAtPoint(world donburi.World, query *donburi.Query, x, y float32) string {
+	xf := fixed.FromFloat(x)
+	yf := fixed.FromFloat(y)
+	unitSizeF := fixed.FromInt(int(unitSize))
+
 	// First pass: check for direct hit (player units only)
 	var directHit *donburi.Entry
 	query.Each(world, func(entry *donburi.Entry) {
@@ -149,7 +154,7 @@ func (s *Selection) SelectAtPoint(world donburi.World, query *donburi.Query, x, 
 			return
 		}
 		pos := components.Position.Get(entry)
-		if x >= pos.X && x <= pos.X+unitSize && y >= pos.Y && y <= pos.Y+unitSize {
+		if xf.Gte(pos.X) && xf.Lte(pos.X.Add(unitSizeF)) && yf.Gte(pos.Y) && yf.Lte(pos.Y.Add(unitSizeF)) {
 			directHit = entry
 		}
 	})
@@ -161,20 +166,22 @@ func (s *Selection) SelectAtPoint(world donburi.World, query *donburi.Query, x, 
 
 	// Second pass: find closest player unit within reasonable distance
 	var closest *donburi.Entry
-	closestDistSq := maxSelectionRadius * maxSelectionRadius
+	maxRadiusF := fixed.FromFloat(maxSelectionRadius)
+	closestDistSq := maxRadiusF.Mul(maxRadiusF)
+	halfUnitSize := fixed.FromInt(int(unitSize / 2))
 
 	query.Each(world, func(entry *donburi.Entry) {
 		if !isLocalTeam(entry) {
 			return
 		}
 		pos := components.Position.Get(entry)
-		centerX := pos.X + unitSize/2
-		centerY := pos.Y + unitSize/2
-		dx := x - centerX
-		dy := y - centerY
-		distSq := dx*dx + dy*dy
+		centerX := pos.X.Add(halfUnitSize)
+		centerY := pos.Y.Add(halfUnitSize)
+		dx := xf.Sub(centerX)
+		dy := yf.Sub(centerY)
+		distSq := dx.Mul(dx).Add(dy.Mul(dy))
 
-		if distSq < closestDistSq {
+		if distSq.Lt(closestDistSq) {
 			closestDistSq = distSq
 			closest = entry
 		}
@@ -189,6 +196,12 @@ func (s *Selection) SelectAtPoint(world donburi.World, query *donburi.Query, x, 
 }
 
 func (s *Selection) SelectInBox(world donburi.World, query *donburi.Query, x1, y1, x2, y2 float32) int {
+	x1f := fixed.FromFloat(x1)
+	y1f := fixed.FromFloat(y1)
+	x2f := fixed.FromFloat(x2)
+	y2f := fixed.FromFloat(y2)
+	four := fixed.FromInt(4)
+
 	count := 0
 	query.Each(world, func(entry *donburi.Entry) {
 		if !isLocalTeam(entry) {
@@ -198,8 +211,9 @@ func (s *Selection) SelectInBox(world donburi.World, query *donburi.Query, x1, y
 		sel := components.Selectable.Get(entry)
 
 		// Check if unit center is in box
-		ux, uy := pos.X+4, pos.Y+4
-		if ux >= x1 && ux <= x2 && uy >= y1 && uy <= y2 {
+		ux := pos.X.Add(four)
+		uy := pos.Y.Add(four)
+		if ux.Gte(x1f) && ux.Lte(x2f) && uy.Gte(y1f) && uy.Lte(y2f) {
 			sel.Selected = true
 			count++
 		}
@@ -215,6 +229,8 @@ func (s *Selection) DeselectAll(world donburi.World, query *donburi.Query) {
 }
 
 func (s *Selection) CommandSelectedTo(world donburi.World, query *donburi.Query, x, y float32) {
+	xf := fixed.FromFloat(x)
+	yf := fixed.FromFloat(y)
 	query.Each(world, func(entry *donburi.Entry) {
 		if !isLocalTeam(entry) {
 			return
@@ -225,8 +241,8 @@ func (s *Selection) CommandSelectedTo(world donburi.World, query *donburi.Query,
 		}
 		if entry.HasComponent(components.Target) {
 			target := components.Target.Get(entry)
-			target.X = x
-			target.Y = y
+			target.X = xf
+			target.Y = yf
 			target.Active = true
 		}
 	})

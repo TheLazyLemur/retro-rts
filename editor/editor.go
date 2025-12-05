@@ -103,7 +103,7 @@ func (e *Editor) drawHierarchy(screenHeight int) {
 
 		p8.Print("Entity "+itoa(idx), 8, y)
 		p8.Color(5)
-		p8.Print("("+ftoa(pos.X)+","+ftoa(pos.Y)+")", 8, y+10)
+		p8.Print("("+ftoa(pos.X.ToFloat())+","+ftoa(pos.Y.ToFloat())+")", 8, y+10)
 
 		y += 24
 		idx++
@@ -140,9 +140,9 @@ func (e *Editor) drawInspector(screenWidth, screenHeight int) {
 		p8.Print("Position", x+4, y)
 		y += 12
 		p8.Color(5)
-		p8.Print("X: "+ftoa(pos.X), x+8, y)
+		p8.Print("X: "+ftoa(pos.X.ToFloat()), x+8, y)
 		y += 10
-		p8.Print("Y: "+ftoa(pos.Y), x+8, y)
+		p8.Print("Y: "+ftoa(pos.Y.ToFloat()), x+8, y)
 		y += 16
 	}
 
@@ -152,9 +152,9 @@ func (e *Editor) drawInspector(screenWidth, screenHeight int) {
 		p8.Print("Velocity", x+4, y)
 		y += 12
 		p8.Color(5)
-		p8.Print("X: "+ftoa(vel.X), x+8, y)
+		p8.Print("X: "+ftoa(vel.X.ToFloat()), x+8, y)
 		y += 10
-		p8.Print("Y: "+ftoa(vel.Y), x+8, y)
+		p8.Print("Y: "+ftoa(vel.Y.ToFloat()), x+8, y)
 	}
 }
 
@@ -165,8 +165,8 @@ func (e *Editor) drawViewport() {
 	e.drawableQuery.Each(e.world, func(entry *donburi.Entry) {
 		pos := components.Position.Get(entry)
 
-		screenX := e.viewport.X + int(pos.X*e.viewport.Scale)
-		screenY := e.viewport.Y + int(pos.Y*e.viewport.Scale)
+		screenX := e.viewport.X + int(pos.X.ToFloat()*e.viewport.Scale)
+		screenY := e.viewport.Y + int(pos.Y.ToFloat()*e.viewport.Scale)
 		w := int(30 * e.viewport.Scale)
 		h := int(20 * e.viewport.Scale)
 

@@ -10,6 +10,7 @@ import (
 	"github.com/yohamta/donburi"
 
 	"retro/components"
+	"retro/fixed"
 )
 
 var upgrader = websocket.Upgrader{
@@ -125,8 +126,8 @@ func (s *Server) handleCommand(msg []byte) {
 		s.drawableQuery.Each(s.world, func(entry *donburi.Entry) {
 			if int(entry.Entity().Id()) == cmd.EntityId {
 				pos := components.Position.Get(entry)
-				pos.X = cmd.X
-				pos.Y = cmd.Y
+				pos.X = fixed.FromFloat(cmd.X)
+				pos.Y = fixed.FromFloat(cmd.Y)
 			}
 		})
 	case "setVelocity":
@@ -134,8 +135,8 @@ func (s *Server) handleCommand(msg []byte) {
 			if int(entry.Entity().Id()) == cmd.EntityId {
 				if entry.HasComponent(components.Velocity) {
 					vel := components.Velocity.Get(entry)
-					vel.X = cmd.X
-					vel.Y = cmd.Y
+					vel.X = fixed.FromFloat(cmd.X)
+					vel.Y = fixed.FromFloat(cmd.Y)
 				}
 			}
 		})
@@ -162,12 +163,12 @@ func (s *Server) BroadcastState() {
 
 		if entry.HasComponent(components.Position) {
 			pos := components.Position.Get(entry)
-			dto.Position = &Vec2Dto{X: pos.X, Y: pos.Y}
+			dto.Position = &Vec2Dto{X: pos.X.ToFloat(), Y: pos.Y.ToFloat()}
 		}
 
 		if entry.HasComponent(components.Velocity) {
 			vel := components.Velocity.Get(entry)
-			dto.Velocity = &Vec2Dto{X: vel.X, Y: vel.Y}
+			dto.Velocity = &Vec2Dto{X: vel.X.ToFloat(), Y: vel.Y.ToFloat()}
 		}
 
 		entities = append(entities, dto)

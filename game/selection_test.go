@@ -2,6 +2,7 @@ package game
 
 import (
 	"retro/components"
+	"retro/fixed"
 	"testing"
 
 	"github.com/yohamta/donburi"
@@ -17,8 +18,8 @@ func setupTestWorld() (donburi.World, *donburi.Query) {
 func createUnit(world donburi.World, x, y float32) *donburi.Entry {
 	entry := world.Entry(world.Create(components.Position, components.Selectable, components.Unit))
 	pos := components.Position.Get(entry)
-	pos.X = x
-	pos.Y = y
+	pos.X = fixed.FromFloat(x)
+	pos.Y = fixed.FromFloat(y)
 	// Mark as active player unit so isPlayerTeam returns true
 	unit := components.Unit.Get(entry)
 	unit.Active = true

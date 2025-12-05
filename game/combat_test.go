@@ -2,6 +2,7 @@ package game
 
 import (
 	"retro/components"
+	"retro/fixed"
 	"retro/game/netcmd"
 	"testing"
 
@@ -43,21 +44,33 @@ func spawnTestUnit(g *RtsGame, x, y float32, team int, unitType components.UnitT
 	)
 	entry := g.World.Entry(entity)
 
-	var speed, damage, atkRange, health, atkCooldown float32
+	var speed, damage, atkRange, health, atkCooldown fixed.Fixed
 	switch unitType {
 	case components.UnitMarine:
-		speed, damage, atkRange, health, atkCooldown = 0.6, 5, 10, 30, 1.0
+		speed = fixed.FromFloat(0.6)
+		damage = fixed.FromInt(5)
+		atkRange = fixed.FromInt(10)
+		health = fixed.FromInt(30)
+		atkCooldown = fixed.One
 	case components.UnitTank:
-		speed, damage, atkRange, health, atkCooldown = 0.3, 15, 30, 80, 1.5
+		speed = fixed.FromFloat(0.3)
+		damage = fixed.FromInt(15)
+		atkRange = fixed.FromInt(30)
+		health = fixed.FromInt(80)
+		atkCooldown = fixed.One.Add(fixed.Half)
 	case components.UnitSniper:
-		speed, damage, atkRange, health, atkCooldown = 0.5, 8, 40, 20, 0.8
+		speed = fixed.Half
+		damage = fixed.FromInt(8)
+		atkRange = fixed.FromInt(40)
+		health = fixed.FromInt(20)
+		atkCooldown = fixed.FromFloat(0.8)
 	}
 
 	// Assign network ID and register in lookup map
 	netId := g.nextNetId
 	g.nextNetId++
 
-	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
+	components.Position.SetValue(entry, components.PositionData{X: fixed.FromFloat(x), Y: fixed.FromFloat(y)})
 	components.Selectable.SetValue(entry, components.SelectableData{Selected: false})
 	components.Target.SetValue(entry, components.TargetData{Active: false})
 	components.Unit.SetValue(entry, components.UnitData{
@@ -71,11 +84,20 @@ func spawnTestUnit(g *RtsGame, x, y float32, team int, unitType components.UnitT
 		Health:         health,
 		MaxHealth:      health,
 		AttackCooldown: atkCooldown,
+		MoveOrderFrame: -30, // Start outside grace period so units can attack immediately
 	})
 
 	g.unitsByNetId[netId] = entry
 
 	return entry
+}
+
+// runCombatCycle runs updateCombat for a full stagger cycle so all units get a turn
+func runCombatCycle(g *RtsGame) {
+	for i := 0; i < CombatStaggerFrames; i++ {
+		g.updateCombat()
+		g.frameCount++
+	}
 }
 
 // simulateProjectiles runs updateProjectiles until all projectiles hit their targets
@@ -104,14 +126,14 @@ func TestAttack_DealsFlatDamage(t *testing.T) {
 
 	initialHealth := components.Unit.Get(target).Health // 30
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	finalHealth := components.Unit.Get(target).Health
-	expectedHealth := initialHealth - 5 // Marine deals 5 damage
+	expectedHealth := initialHealth.Sub(fixed.FromInt(5)) // Marine deals 5 damage
 
 	if finalHealth != expectedHealth {
-		t.Errorf("expected health %.0f after attack, got %.0f", expectedHealth, finalHealth)
+		t.Errorf("expected health %.0f after attack, got %.0f", expectedHealth.ToFloat(), finalHealth.ToFloat())
 	}
 }
 
@@ -124,14 +146,14 @@ func TestAttack_TankDeals15Damage(t *testing.T) {
 
 	initialHealth := components.Unit.Get(target).Health // 30
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	finalHealth := components.Unit.Get(target).Health
-	expectedHealth := initialHealth - 15 // Tank deals 15 damage
+	expectedHealth := initialHealth.Sub(fixed.FromInt(15)) // Tank deals 15 damage
 
 	if finalHealth != expectedHealth {
-		t.Errorf("expected health %.0f after tank attack, got %.0f", expectedHealth, finalHealth)
+		t.Errorf("expected health %.0f after tank attack, got %.0f", expectedHealth.ToFloat(), finalHealth.ToFloat())
 	}
 }
 
@@ -139,16 +161,17 @@ func TestAttack_TankSplashDamagesNearbyEnemies(t *testing.T) {
 	g := setupCombatTestGame()
 
 	// Tank at origin targets primary enemy
+	// Impact at primary center (64, 54), splash radius is 36px
 	spawnTestUnit(g, 50, 50, 1, components.UnitTank)
-	primary := spawnTestUnit(g, 60, 50, 2, components.UnitMarine)   // Primary target
-	nearby := spawnTestUnit(g, 65, 50, 2, components.UnitMarine)    // Within splash radius (12px from impact)
-	faraway := spawnTestUnit(g, 90, 50, 2, components.UnitMarine)   // Outside splash radius
+	primary := spawnTestUnit(g, 60, 50, 2, components.UnitMarine)   // Primary target (center at 64,54)
+	nearby := spawnTestUnit(g, 65, 50, 2, components.UnitMarine)    // Within splash radius (center at 69,54 = 5px from impact)
+	faraway := spawnTestUnit(g, 110, 50, 2, components.UnitMarine)  // Outside splash radius (center at 114,54 = 50px from impact)
 
 	primaryInitial := components.Unit.Get(primary).Health
 	nearbyInitial := components.Unit.Get(nearby).Health
 	farawayInitial := components.Unit.Get(faraway).Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	primaryFinal := components.Unit.Get(primary).Health
@@ -156,42 +179,45 @@ func TestAttack_TankSplashDamagesNearbyEnemies(t *testing.T) {
 	farawayFinal := components.Unit.Get(faraway).Health
 
 	// Primary takes full damage (15)
-	if primaryFinal != primaryInitial-15 {
-		t.Errorf("primary target: expected %.0f damage, got %.0f", float32(15), primaryInitial-primaryFinal)
+	expectedPrimaryDamage := fixed.FromInt(15)
+	if primaryFinal != primaryInitial.Sub(expectedPrimaryDamage) {
+		t.Errorf("primary target: expected %v damage, got %v", expectedPrimaryDamage.ToFloat(), primaryInitial.Sub(primaryFinal).ToFloat())
 	}
 
 	// Nearby takes splash damage (15 * 0.5 = 7.5)
-	expectedSplash := float32(15 * TankSplashDamage)
-	if nearbyFinal != nearbyInitial-expectedSplash {
-		t.Errorf("nearby target: expected %.1f splash damage, got %.1f", expectedSplash, nearbyInitial-nearbyFinal)
+	expectedSplash := fixed.FromInt(15).Mul(fixed.Fixed(TankSplashDamage))
+	if nearbyFinal != nearbyInitial.Sub(expectedSplash) {
+		t.Errorf("nearby target: expected %.1f splash damage, got %.1f", expectedSplash.ToFloat(), nearbyInitial.Sub(nearbyFinal).ToFloat())
 	}
 
 	// Far away takes no damage
 	if farawayFinal != farawayInitial {
-		t.Errorf("far target: expected no damage, got %.0f", farawayInitial-farawayFinal)
+		t.Errorf("far target: expected no damage, got %.0f", farawayInitial.Sub(farawayFinal).ToFloat())
 	}
 }
 
 func TestAttack_TankSplashDoesNotHitAllies(t *testing.T) {
 	g := setupCombatTestGame()
 
+	// Ally is within splash radius but should not take damage (same team)
+	// Place ally outside target's attack range (Marine range is 10px) but within splash radius (36px)
 	spawnTestUnit(g, 50, 50, 1, components.UnitTank)
-	target := spawnTestUnit(g, 60, 50, 2, components.UnitMarine)
-	ally := spawnTestUnit(g, 65, 50, 1, components.UnitMarine) // Ally near impact
+	target := spawnTestUnit(g, 60, 50, 2, components.UnitMarine)  // Target center at (64, 54)
+	ally := spawnTestUnit(g, 80, 50, 1, components.UnitMarine)    // Ally center at (84, 54), 20px from impact, 20px from target (out of range)
 
 	allyInitial := components.Unit.Get(ally).Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	allyFinal := components.Unit.Get(ally).Health
 
 	if allyFinal != allyInitial {
-		t.Errorf("ally should not take splash damage, got %.0f", allyInitial-allyFinal)
+		t.Errorf("ally should not take splash damage, got %.0f", allyInitial.Sub(allyFinal).ToFloat())
 	}
 
 	// Verify target was hit (sanity check)
-	if components.Unit.Get(target).Health == 30 {
+	if components.Unit.Get(target).Health == fixed.FromInt(30) {
 		t.Error("target should have taken damage")
 	}
 }
@@ -205,14 +231,14 @@ func TestAttack_SniperDeals8Damage(t *testing.T) {
 
 	initialHealth := components.Unit.Get(target).Health // 30
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	finalHealth := components.Unit.Get(target).Health
-	expectedHealth := initialHealth - 8 // Sniper deals 8 damage
+	expectedHealth := initialHealth.Sub(fixed.FromInt(8)) // Sniper deals 8 damage
 
 	if finalHealth != expectedHealth {
-		t.Errorf("expected health %.0f after sniper attack, got %.0f", expectedHealth, finalHealth)
+		t.Errorf("expected health %.0f after sniper attack, got %.0f", expectedHealth.ToFloat(), finalHealth.ToFloat())
 	}
 }
 
@@ -225,13 +251,13 @@ func TestAttack_RespectsRange(t *testing.T) {
 
 	initialHealth := components.Unit.Get(target).Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	finalHealth := components.Unit.Get(target).Health
 
 	if finalHealth != initialHealth {
-		t.Errorf("expected no damage when target is out of range, health changed from %.0f to %.0f", initialHealth, finalHealth)
+		t.Errorf("expected no damage when target is out of range, health changed from %.0f to %.0f", initialHealth.ToFloat(), finalHealth.ToFloat())
 	}
 }
 
@@ -244,7 +270,7 @@ func TestAttack_SniperHasLongestRange(t *testing.T) {
 
 	initialHealth := components.Unit.Get(target).Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	finalHealth := components.Unit.Get(target).Health
@@ -263,17 +289,17 @@ func TestAttack_CooldownPreventsImmediateReattack(t *testing.T) {
 	initialHealth := components.Unit.Get(target).Health
 
 	// First attack
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 	healthAfterFirstAttack := components.Unit.Get(target).Health
 
 	// Second attack immediately - should be blocked by cooldown
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 	healthAfterSecondAttempt := components.Unit.Get(target).Health
 
-	if healthAfterFirstAttack != initialHealth-5 {
-		t.Errorf("expected first attack to deal 5 damage, got %.0f", initialHealth-healthAfterFirstAttack)
+	if healthAfterFirstAttack != initialHealth.Sub(fixed.FromInt(5)) {
+		t.Errorf("expected first attack to deal 5 damage, got %.0f", initialHealth.Sub(healthAfterFirstAttack).ToFloat())
 	}
 	if healthAfterSecondAttempt != healthAfterFirstAttack {
 		t.Error("expected no damage during cooldown")
@@ -281,7 +307,7 @@ func TestAttack_CooldownPreventsImmediateReattack(t *testing.T) {
 
 	// Verify cooldown was set
 	unit := components.Unit.Get(attacker)
-	if unit.AttackTimer <= 0 {
+	if unit.AttackTimer.Lte(fixed.Zero) {
 		t.Error("expected attack timer to be set after attacking")
 	}
 }
@@ -293,7 +319,7 @@ func TestAttack_CooldownExpiresOverTime(t *testing.T) {
 	target := spawnTestUnit(g, 55, 50, 2, components.UnitTank) // Tank has 80 health
 
 	// First attack
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 	healthAfterFirstAttack := components.Unit.Get(target).Health
 
@@ -301,6 +327,7 @@ func TestAttack_CooldownExpiresOverTime(t *testing.T) {
 	// Marine cooldown is 1.0s, add extra frame for floating point precision
 	for i := 0; i < 61; i++ {
 		g.updateCombat()
+		g.frameCount++
 		simulateProjectiles(g)
 	}
 
@@ -321,7 +348,7 @@ func TestAttack_DoesNotTargetAllies(t *testing.T) {
 
 	initialHealth := components.Unit.Get(ally).Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	finalHealth := components.Unit.Get(ally).Health
@@ -336,7 +363,7 @@ func TestRemoveDeadUnits_ZeroHealth(t *testing.T) {
 
 	target := spawnTestUnit(g, 50, 50, 2, components.UnitMarine)
 	unit := components.Unit.Get(target)
-	unit.Health = 0
+	unit.Health = fixed.Zero
 
 	g.removeDeadUnits()
 
@@ -350,7 +377,7 @@ func TestRemoveDeadUnits_NegativeHealth(t *testing.T) {
 
 	target := spawnTestUnit(g, 50, 50, 2, components.UnitMarine)
 	unit := components.Unit.Get(target)
-	unit.Health = -5
+	unit.Health = fixed.FromInt(-5)
 
 	g.removeDeadUnits()
 
@@ -386,7 +413,7 @@ func TestAttack_TargetsNearestEnemy(t *testing.T) {
 	nearInitial := components.Unit.Get(nearEnemy).Health
 	farInitial := components.Unit.Get(farEnemy).Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	nearFinal := components.Unit.Get(nearEnemy).Health
@@ -409,7 +436,7 @@ func TestAttack_InactiveUnitDoesNotAttack(t *testing.T) {
 
 	initialHealth := components.Unit.Get(target).Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	finalHealth := components.Unit.Get(target).Health
@@ -430,7 +457,7 @@ func TestAttack_InactiveTargetNotAttacked(t *testing.T) {
 	targetUnit.Active = false
 	initialHealth := targetUnit.Health
 
-	g.updateCombat()
+	runCombatCycle(g)
 	simulateProjectiles(g)
 
 	if targetUnit.Health != initialHealth {
@@ -453,6 +480,7 @@ func BenchmarkUpdateCombat_SmallBattle(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		g.updateCombat()
+		g.frameCount++
 	}
 }
 
@@ -469,6 +497,7 @@ func BenchmarkUpdateCombat_MediumBattle(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		g.updateCombat()
+		g.frameCount++
 	}
 }
 
@@ -485,6 +514,7 @@ func BenchmarkUpdateCombat_LargeBattle(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		g.updateCombat()
+		g.frameCount++
 	}
 }
 
@@ -501,6 +531,7 @@ func BenchmarkUpdateCombat_NoEnemiesInRange(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		g.updateCombat()
+		g.frameCount++
 	}
 }
 
@@ -521,6 +552,7 @@ func BenchmarkUpdateCombat_MixedUnitTypes(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		g.updateCombat()
+		g.frameCount++
 	}
 }
 
@@ -585,6 +617,7 @@ func BenchmarkUpdateCombat_MaxUnitsWithBuildings(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		g.updateCombat()
+		g.frameCount++
 	}
 }
 
@@ -596,7 +629,7 @@ func spawnTestBuilding(g *RtsGame, x, y float32, team int, buildingType componen
 	)
 	entry := g.World.Entry(entity)
 
-	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
+	components.Position.SetValue(entry, components.PositionData{X: fixed.FromFloat(x), Y: fixed.FromFloat(y)})
 	components.Selectable.SetValue(entry, components.SelectableData{Selected: false})
 	components.Building.SetValue(entry, components.BuildingData{
 		Active: true,
@@ -614,7 +647,7 @@ func spawnTestResource(g *RtsGame, x, y float32) *donburi.Entry {
 	)
 	entry := g.World.Entry(entity)
 
-	components.Position.SetValue(entry, components.PositionData{X: x, Y: y})
+	components.Position.SetValue(entry, components.PositionData{X: fixed.FromFloat(x), Y: fixed.FromFloat(y)})
 	components.Resource.SetValue(entry, components.ResourceData{Active: true, Amount: 1000})
 
 	return entry
@@ -768,7 +801,8 @@ const slowCpuMultiplier = 100 // Simulate ~100x slower CPU
 
 func setupFullGameTest() *RtsGame {
 	g := &RtsGame{
-		Gold: map[int]int{1: 500, 2: 500},
+		Gold:         map[int]int{1: 500, 2: 500},
+		unitsByNetId: make(map[int]*donburi.Entry),
 	}
 	g.World = donburi.NewWorld()
 	g.unitQuery = donburi.NewQuery(filter.Contains(
@@ -785,6 +819,17 @@ func setupFullGameTest() *RtsGame {
 		components.Position,
 		components.Resource,
 	))
+	g.projectileQuery = donburi.NewQuery(filter.Contains(
+		components.Projectile,
+	))
+
+	// Pre-allocate projectile pool
+	for i := 0; i < MaxProjectiles; i++ {
+		entity := g.World.Create(components.Projectile)
+		entry := g.World.Entry(entity)
+		components.Projectile.SetValue(entry, components.ProjectileData{Active: false})
+	}
+
 	return g
 }
 
@@ -809,6 +854,7 @@ func BenchmarkSlowCpu_FullFrame_SmallGame(b *testing.B) {
 			g.updateCombat()
 			g.removeDeadUnits()
 			g.updateIncome()
+			g.frameCount++
 		}
 	}
 }
@@ -836,6 +882,7 @@ func BenchmarkSlowCpu_FullFrame_MediumGame(b *testing.B) {
 			g.updateCombat()
 			g.removeDeadUnits()
 			g.updateIncome()
+			g.frameCount++
 		}
 	}
 }
@@ -863,6 +910,7 @@ func BenchmarkSlowCpu_FullFrame_MaxGame(b *testing.B) {
 			g.updateCombat()
 			g.removeDeadUnits()
 			g.updateIncome()
+			g.frameCount++
 		}
 	}
 }
@@ -882,6 +930,7 @@ func BenchmarkSlowCpu_CombatOnly_WorstCase(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for frame := 0; frame < slowCpuMultiplier; frame++ {
 			g.updateCombat()
+			g.frameCount++
 		}
 	}
 }
@@ -957,12 +1006,12 @@ func TestZeroAlloc_UpdateProjectiles(t *testing.T) {
 			proj := components.Projectile.Get(entry)
 			if !proj.Active {
 				proj.Active = true
-				proj.X = float32(i * 10)
-				proj.Y = 50
-				proj.TargetX = float32(i*10 + 100)
-				proj.TargetY = 50
-				proj.Speed = 2
-				proj.TotalDist = 100
+				proj.X = fixed.FromInt(i * 10)
+				proj.Y = fixed.FromInt(50)
+				proj.TargetX = fixed.FromInt(i*10 + 100)
+				proj.TargetY = fixed.FromInt(50)
+				proj.Speed = fixed.Two
+				proj.TotalDist = fixed.FromInt(100)
 			}
 		})
 	}
@@ -1116,11 +1165,11 @@ func BenchmarkUpdateProduction_WithRally(b *testing.B) {
 	bd := components.Building.Get(building)
 	bd.Producing = true
 	bd.ProduceType = components.UnitMarine
-	bd.ProduceTime = 0.01 // Very short for testing
+	bd.ProduceTime = fixed.FromFloat(0.01) // Very short for testing
 	bd.QueueCount = 1
 	bd.RallySet = true
-	bd.RallyX = 100
-	bd.RallyY = 100
+	bd.RallyX = fixed.FromInt(100)
+	bd.RallyY = fixed.FromInt(100)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -1148,11 +1197,11 @@ func BenchmarkUpdateProduction_ManyBuildings(b *testing.B) {
 		bd := components.Building.Get(building)
 		bd.Producing = true
 		bd.ProduceType = components.UnitMarine
-		bd.ProduceTime = 0.01
+		bd.ProduceTime = fixed.FromFloat(0.01)
 		bd.QueueCount = 1
 		bd.RallySet = true
-		bd.RallyX = 100
-		bd.RallyY = 100
+		bd.RallyX = fixed.FromInt(100)
+		bd.RallyY = fixed.FromInt(100)
 		buildings = append(buildings, building)
 	}
 
@@ -1182,11 +1231,11 @@ func TestZeroAlloc_UpdateProduction(t *testing.T) {
 	bd := components.Building.Get(building)
 	bd.Producing = true
 	bd.ProduceType = components.UnitMarine
-	bd.ProduceTime = 0.01
+	bd.ProduceTime = fixed.FromFloat(0.01)
 	bd.QueueCount = 1
 	bd.RallySet = true
-	bd.RallyX = 100
-	bd.RallyY = 100
+	bd.RallyX = fixed.FromInt(100)
+	bd.RallyY = fixed.FromInt(100)
 
 	// Warm up
 	g.updateProduction()

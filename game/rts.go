@@ -8,6 +8,7 @@ import (
 	"github.com/yohamta/donburi/filter"
 
 	"retro/components"
+	"retro/fixed"
 	"retro/game/netcmd"
 	"retro/input"
 )
@@ -24,8 +25,16 @@ const (
 	MaxEffects     = 50
 
 	// Tank splash damage
-	TankSplashRadius = 36.0 // Pixels from impact center
-	TankSplashDamage = 0.5  // 50% of direct damage to splash targets
+	TankSplashRadius = 36 // Pixels from impact center
+	TankSplashDamage = 32768 // 0.5 in Q16.16 (50% of direct damage to splash targets)
+
+	// Spatial grid for O(1) neighbor lookup
+	GridCellSize = 64 // Pixels per cell (should be >= max attack range)
+	GridCols     = (MapWidth + GridCellSize - 1) / GridCellSize
+	GridRows     = (MapHeight + GridCellSize - 1) / GridCellSize
+
+	// Combat frame stagger - units search for targets on rotating frames
+	CombatStaggerFrames = 3
 )
 
 // Explosion effect (visual only)
@@ -76,6 +85,15 @@ type RtsGame struct {
 
 	// Visual effects pool
 	explosions [MaxEffects]Explosion
+
+	// Spatial grid for combat (rebuilt each frame)
+	unitGrid       [GridRows][GridCols][MaxUnits]*donburi.Entry
+	unitGridCounts [GridRows][GridCols]int
+
+	// Spatial grid for resources (rebuilt once at init, resources don't move)
+	resourceGrid       [GridRows][GridCols][MaxResources]*donburi.Entry
+	resourceGridCounts [GridRows][GridCols]int
+	resourceGridBuilt  bool
 }
 
 func NewRtsGame() *RtsGame {
@@ -149,34 +167,34 @@ func (g *RtsGame) Init() {
 	g.initPools()
 
 	// Spawn resource patches (spread across 640x288 map)
-	g.spawnResource(80, 100)   // Near player base
-	g.spawnResource(200, 60)   // Player expansion
-	g.spawnResource(320, 140)  // Center
-	g.spawnResource(440, 60)   // Enemy expansion
-	g.spawnResource(560, 100)  // Near enemy base
-	g.spawnResource(320, 240)  // Bottom center
+	g.spawnResource(fixed.FromInt(80), fixed.FromInt(100))   // Near player base
+	g.spawnResource(fixed.FromInt(200), fixed.FromInt(60))   // Player expansion
+	g.spawnResource(fixed.FromInt(320), fixed.FromInt(140))  // Center
+	g.spawnResource(fixed.FromInt(440), fixed.FromInt(60))   // Enemy expansion
+	g.spawnResource(fixed.FromInt(560), fixed.FromInt(100))  // Near enemy base
+	g.spawnResource(fixed.FromInt(320), fixed.FromInt(240))  // Bottom center
 
 	// Spawn team 1 buildings - left side
-	g.spawnBuilding(20, 80, 1, components.BuildingBarracks)
-	g.spawnBuilding(20, 110, 1, components.BuildingFactory)
+	g.spawnBuilding(fixed.FromInt(20), fixed.FromInt(80), 1, components.BuildingBarracks)
+	g.spawnBuilding(fixed.FromInt(20), fixed.FromInt(110), 1, components.BuildingFactory)
 
 	// Spawn team 1 units - left side
-	g.spawnUnit(50, 60, 1, components.UnitMarine)
-	g.spawnUnit(70, 60, 1, components.UnitMarine)
-	g.spawnUnit(90, 60, 1, components.UnitTank)
-	g.spawnUnit(110, 60, 1, components.UnitSniper)
-	g.spawnUnit(130, 60, 1, components.UnitSniper)
+	g.spawnUnit(fixed.FromInt(50), fixed.FromInt(60), 1, components.UnitMarine)
+	g.spawnUnit(fixed.FromInt(70), fixed.FromInt(60), 1, components.UnitMarine)
+	g.spawnUnit(fixed.FromInt(90), fixed.FromInt(60), 1, components.UnitTank)
+	g.spawnUnit(fixed.FromInt(110), fixed.FromInt(60), 1, components.UnitSniper)
+	g.spawnUnit(fixed.FromInt(130), fixed.FromInt(60), 1, components.UnitSniper)
 
 	// Spawn team 2 buildings - right side (mirrored)
-	g.spawnBuilding(604, 80, 2, components.BuildingBarracks)
-	g.spawnBuilding(604, 110, 2, components.BuildingFactory)
+	g.spawnBuilding(fixed.FromInt(604), fixed.FromInt(80), 2, components.BuildingBarracks)
+	g.spawnBuilding(fixed.FromInt(604), fixed.FromInt(110), 2, components.BuildingFactory)
 
 	// Spawn team 2 units - right side
-	g.spawnUnit(520, 60, 2, components.UnitMarine)
-	g.spawnUnit(540, 60, 2, components.UnitMarine)
-	g.spawnUnit(560, 60, 2, components.UnitTank)
-	g.spawnUnit(580, 60, 2, components.UnitSniper)
-	g.spawnUnit(600, 60, 2, components.UnitSniper)
+	g.spawnUnit(fixed.FromInt(520), fixed.FromInt(60), 2, components.UnitMarine)
+	g.spawnUnit(fixed.FromInt(540), fixed.FromInt(60), 2, components.UnitMarine)
+	g.spawnUnit(fixed.FromInt(560), fixed.FromInt(60), 2, components.UnitTank)
+	g.spawnUnit(fixed.FromInt(580), fixed.FromInt(60), 2, components.UnitSniper)
+	g.spawnUnit(fixed.FromInt(600), fixed.FromInt(60), 2, components.UnitSniper)
 
 	// Position camera and cursor based on local team
 	localTeam := netcmd.GetLocalTeam()
@@ -229,7 +247,7 @@ func (g *RtsGame) initPools() {
 	}
 }
 
-func (g *RtsGame) spawnUnit(x, y float32, team int, unitType components.UnitType) donburi.Entity {
+func (g *RtsGame) spawnUnit(x, y fixed.Fixed, team int, unitType components.UnitType) donburi.Entity {
 	// Find inactive slot in pool
 	var entry *donburi.Entry
 	g.unitQuery.Each(g.World, func(e *donburi.Entry) {
@@ -246,15 +264,30 @@ func (g *RtsGame) spawnUnit(x, y float32, team int, unitType components.UnitType
 		panic("unit pool exhausted!")
 	}
 
-	// Stats based on unit type
-	var speed, damage, atkRange, health, atkCooldown float32
+	// Stats based on unit type (Q16.16 fixed-point)
+	var speed, damage, atkRange, health, atkCooldown fixed.Fixed
 	switch unitType {
 	case components.UnitMarine:
-		speed, damage, atkRange, health, atkCooldown = 0.6, 5, 10, 30, 1.0
+		// 0.6, 5, 10, 30, 1.0
+		speed = fixed.FromFloat(0.6)
+		damage = fixed.FromInt(5)
+		atkRange = fixed.FromInt(10)
+		health = fixed.FromInt(30)
+		atkCooldown = fixed.One
 	case components.UnitTank:
-		speed, damage, atkRange, health, atkCooldown = 0.3, 15, 30, 80, 1.5
+		// 0.3, 15, 30, 80, 1.5
+		speed = fixed.FromFloat(0.3)
+		damage = fixed.FromInt(15)
+		atkRange = fixed.FromInt(30)
+		health = fixed.FromInt(80)
+		atkCooldown = fixed.One.Add(fixed.Half)
 	case components.UnitSniper:
-		speed, damage, atkRange, health, atkCooldown = 0.5, 8, 40, 20, 0.8
+		// 0.5, 8, 40, 20, 0.8
+		speed = fixed.Half
+		damage = fixed.FromInt(8)
+		atkRange = fixed.FromInt(40)
+		health = fixed.FromInt(20)
+		atkCooldown = fixed.FromFloat(0.8)
 	}
 
 	// Assign network ID
@@ -284,7 +317,7 @@ func (g *RtsGame) spawnUnit(x, y float32, team int, unitType components.UnitType
 	return entry.Entity()
 }
 
-func (g *RtsGame) spawnBuilding(x, y float32, team int, buildingType components.BuildingType) donburi.Entity {
+func (g *RtsGame) spawnBuilding(x, y fixed.Fixed, team int, buildingType components.BuildingType) donburi.Entity {
 	// Find inactive slot in pool
 	var entry *donburi.Entry
 	g.buildingQuery.Each(g.World, func(e *donburi.Entry) {
@@ -301,14 +334,14 @@ func (g *RtsGame) spawnBuilding(x, y float32, team int, buildingType components.
 		panic("building pool exhausted!")
 	}
 
-	var produceTime float32
+	var produceTime fixed.Fixed
 	switch buildingType {
 	case components.BuildingBarracks:
-		produceTime = 3.0
+		produceTime = fixed.FromInt(3)
 	case components.BuildingFactory:
-		produceTime = 5.0
+		produceTime = fixed.FromInt(5)
 	case components.BuildingRange:
-		produceTime = 4.0
+		produceTime = fixed.FromInt(4)
 	}
 
 	// Activate and configure
@@ -324,7 +357,7 @@ func (g *RtsGame) spawnBuilding(x, y float32, team int, buildingType components.
 	return entry.Entity()
 }
 
-func (g *RtsGame) spawnResource(x, y float32) donburi.Entity {
+func (g *RtsGame) spawnResource(x, y fixed.Fixed) donburi.Entity {
 	// Find inactive slot in pool
 	var entry *donburi.Entry
 	g.resourceQuery.Each(g.World, func(e *donburi.Entry) {
@@ -348,7 +381,7 @@ func (g *RtsGame) spawnResource(x, y float32) donburi.Entity {
 	return entry.Entity()
 }
 
-func (g *RtsGame) spawnProjectile(fromX, fromY, toX, toY float32, targetNetId int, damage float32, team int, unitType components.UnitType) {
+func (g *RtsGame) spawnProjectile(fromX, fromY, toX, toY fixed.Fixed, targetNetId int, damage fixed.Fixed, team int, unitType components.UnitType) {
 	// Find inactive slot in pool
 	var entry *donburi.Entry
 	g.projectileQuery.Each(g.World, func(e *donburi.Entry) {
@@ -366,21 +399,21 @@ func (g *RtsGame) spawnProjectile(fromX, fromY, toX, toY float32, targetNetId in
 	}
 
 	// Calculate total distance for arc progress
-	dx := toX - fromX
-	dy := toY - fromY
-	totalDist := sqrt(dx*dx + dy*dy)
+	dx := toX.Sub(fromX)
+	dy := toY.Sub(fromY)
+	totalDist := fixed.Sqrt(dx.Mul(dx).Add(dy.Mul(dy)))
 
 	// Speed varies by unit type
-	var speed float32
+	var speed fixed.Fixed
 	switch unitType {
 	case components.UnitMarine:
-		speed = 3.0 // Fast bullet
+		speed = fixed.FromInt(3) // Fast bullet
 	case components.UnitTank:
-		speed = 1.5 // Slower lobbed shell
+		speed = fixed.One.Add(fixed.Half) // 1.5 - Slower lobbed shell
 	case components.UnitSniper:
-		speed = 5.0 // Very fast tracer
+		speed = fixed.FromInt(5) // Very fast tracer
 	default:
-		speed = 2.0
+		speed = fixed.Two
 	}
 
 	// Activate and configure
@@ -388,7 +421,7 @@ func (g *RtsGame) spawnProjectile(fromX, fromY, toX, toY float32, targetNetId in
 		Active:      true,
 		X:           fromX,
 		Y:           fromY,
-		Z:           0,
+		Z:           fixed.Zero,
 		TargetX:     toX,
 		TargetY:     toY,
 		TargetNetId: targetNetId,
@@ -396,7 +429,7 @@ func (g *RtsGame) spawnProjectile(fromX, fromY, toX, toY float32, targetNetId in
 		Speed:       speed,
 		Team:        team,
 		UnitType:    unitType,
-		Progress:    0,
+		Progress:    fixed.Zero,
 		TotalDist:   totalDist,
 	})
 }
@@ -499,21 +532,23 @@ func (g *RtsGame) Update() {
 			return
 		}
 
-		dx := target.X - pos.X
-		dy := target.Y - pos.Y
-		dist := dx*dx + dy*dy
+		dx := target.X.Sub(pos.X)
+		dy := target.Y.Sub(pos.Y)
+		distSq := dx.Mul(dx).Add(dy.Mul(dy))
 
-		if dist < 4 {
+		// Within 2 pixels (4 in fixed squared = 4*65536*65536 but we compare raw)
+		if distSq < fixed.FromInt(4) {
 			target.Active = false
 			return
 		}
 
-		// Normalize and move
-		speed := unit.Speed
-		if dist > 0 {
-			invDist := speed / sqrt(dist)
-			pos.X += dx * invDist
-			pos.Y += dy * invDist
+		// Normalize and move using inverse sqrt
+		if distSq > fixed.Zero {
+			invDist := fixed.InvSqrt(distSq)
+			vx := dx.Mul(unit.Speed).Mul(invDist)
+			vy := dy.Mul(unit.Speed).Mul(invDist)
+			pos.X = pos.X.Add(vx)
+			pos.Y = pos.Y.Add(vy)
 		}
 	})
 }
@@ -626,8 +661,8 @@ func (g *RtsGame) ExecuteCommand(cmd netcmd.Command) {
 		g.Selection.SelectInBox(g.World, g.selectQuery, x1, y1, x2, y2)
 
 	case netcmd.CmdMove:
-		x := float32(cmd.Data["x"].(float64))
-		y := float32(cmd.Data["y"].(float64))
+		x := fixed.FromFloat(float32(cmd.Data["x"].(float64)))
+		y := fixed.FromFloat(float32(cmd.Data["y"].(float64)))
 		unitIdsRaw := cmd.Data["units"].([]any)
 		for _, idRaw := range unitIdsRaw {
 			netId := int(idRaw.(float64))
@@ -644,8 +679,8 @@ func (g *RtsGame) ExecuteCommand(cmd netcmd.Command) {
 		}
 
 	case netcmd.CmdRally:
-		x := float32(cmd.Data["x"].(float64))
-		y := float32(cmd.Data["y"].(float64))
+		x := fixed.FromFloat(float32(cmd.Data["x"].(float64)))
+		y := fixed.FromFloat(float32(cmd.Data["y"].(float64)))
 		g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
 			building := components.Building.Get(entry)
 			if !building.Active {
@@ -666,8 +701,8 @@ func (g *RtsGame) ExecuteCommand(cmd netcmd.Command) {
 			return // Not enough gold - reject command
 		}
 		g.Gold[team] -= cost
-		x := float32(cmd.Data["x"].(float64))
-		y := float32(cmd.Data["y"].(float64))
+		x := fixed.FromFloat(float32(cmd.Data["x"].(float64)))
+		y := fixed.FromFloat(float32(cmd.Data["y"].(float64)))
 		buildingType := components.BuildingType(cmd.Data["building_type"].(float64))
 		g.spawnBuilding(x, y, team, buildingType)
 
@@ -679,8 +714,8 @@ func (g *RtsGame) ExecuteCommand(cmd netcmd.Command) {
 		}
 		g.Gold[team] -= cost
 		unitType := components.UnitType(cmd.Data["unit_type"].(float64))
-		bx := float32(cmd.Data["bx"].(float64))
-		by := float32(cmd.Data["by"].(float64))
+		bx := fixed.FromFloat(float32(cmd.Data["bx"].(float64)))
+		by := fixed.FromFloat(float32(cmd.Data["by"].(float64)))
 		// Find building by position and queue production
 		g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
 			building := components.Building.Get(entry)
@@ -693,7 +728,7 @@ func (g *RtsGame) ExecuteCommand(cmd netcmd.Command) {
 				if !building.Producing {
 					building.Producing = true
 					building.ProduceType = unitType
-					building.ProduceTimer = 0
+					building.ProduceTimer = fixed.Zero
 				}
 			}
 		})
@@ -717,14 +752,16 @@ func (g *RtsGame) openContextMenu() {
 			return
 		}
 		pos := components.Position.Get(entry)
+		posXf := pos.X.ToFloat()
+		posYf := pos.Y.ToFloat()
 
 		// Buildings are 16x16
-		if g.Cursor.X >= pos.X && g.Cursor.X <= pos.X+16 &&
-			g.Cursor.Y >= pos.Y && g.Cursor.Y <= pos.Y+16 &&
+		if g.Cursor.X >= posXf && g.Cursor.X <= posXf+16 &&
+			g.Cursor.Y >= posYf && g.Cursor.Y <= posYf+16 &&
 			building.Team == localTeam { // Only local team buildings
 			foundBuilding = building
-			buildingX = pos.X
-			buildingY = pos.Y
+			buildingX = posXf
+			buildingY = posYf
 		}
 	})
 
@@ -769,12 +806,12 @@ func (g *RtsGame) updateProduction() {
 		}
 
 		// Progress production (60 FPS assumed)
-		building.ProduceTimer += 1.0 / 60.0
+		building.ProduceTimer = building.ProduceTimer.Add(DtFixed)
 
-		if building.ProduceTimer >= building.ProduceTime {
+		if building.ProduceTimer.Gte(building.ProduceTime) {
 			// Spawn unit
-			spawnX := pos.X + 18 // Spawn to the right of building
-			spawnY := pos.Y + 4
+			spawnX := pos.X.Add(fixed.FromInt(18)) // Spawn to the right of building
+			spawnY := pos.Y.Add(fixed.FromInt(4))
 
 			unitType := building.ProduceType
 			spawnedEntity := g.spawnUnit(spawnX, spawnY, building.Team, unitType)
@@ -790,7 +827,7 @@ func (g *RtsGame) updateProduction() {
 
 			// Decrease queue
 			building.QueueCount--
-			building.ProduceTimer = 0
+			building.ProduceTimer = fixed.Zero
 
 			if building.QueueCount <= 0 {
 				building.Producing = false
@@ -799,12 +836,64 @@ func (g *RtsGame) updateProduction() {
 	})
 }
 
-const (
-	HarvesterRange  float32 = 32 // Detection radius for resource patches
-	IncomePerSecond int     = 10
+// Fixed-point constants for game logic
+var (
+	HarvesterRange  = fixed.FromInt(32) // Detection radius for resource patches
+	IncomePerSecond = 10
+	DtFixed         = fixed.One.DivInt(60) // 1/60 in fixed-point
 )
 
+func (g *RtsGame) buildResourceGrid() {
+	if g.resourceGridBuilt {
+		return
+	}
+
+	// Clear grid counts
+	for row := range g.resourceGridCounts {
+		for col := range g.resourceGridCounts[row] {
+			g.resourceGridCounts[row][col] = 0
+		}
+	}
+
+	// Populate grid with active resources
+	g.resourceQuery.Each(g.World, func(entry *donburi.Entry) {
+		resource := components.Resource.Get(entry)
+		if !resource.Active {
+			return
+		}
+		pos := components.Position.Get(entry)
+		col := pos.X.ToInt() / GridCellSize
+		row := pos.Y.ToInt() / GridCellSize
+
+		// Clamp to grid bounds
+		if col < 0 {
+			col = 0
+		} else if col >= GridCols {
+			col = GridCols - 1
+		}
+		if row < 0 {
+			row = 0
+		} else if row >= GridRows {
+			row = GridRows - 1
+		}
+
+		count := g.resourceGridCounts[row][col]
+		if count < MaxResources {
+			g.resourceGrid[row][col][count] = entry
+			g.resourceGridCounts[row][col] = count + 1
+		}
+	})
+
+	g.resourceGridBuilt = true
+}
+
 func (g *RtsGame) updateIncome() {
+	// Build resource grid once (resources don't move)
+	g.buildResourceGrid()
+
+	rangeSq := HarvesterRange.Mul(HarvesterRange)
+	searchRadius := HarvesterRange.ToInt()/GridCellSize + 1
+
 	g.buildingQuery.Each(g.World, func(entry *donburi.Entry) {
 		building := components.Building.Get(entry)
 		if !building.Active || building.Type != components.BuildingHarvester {
@@ -812,43 +901,96 @@ func (g *RtsGame) updateIncome() {
 		}
 
 		pos := components.Position.Get(entry)
-		buildingCenterX := pos.X + 8
-		buildingCenterY := pos.Y + 8
+		eight := fixed.FromInt(8)
+		buildingCenterX := pos.X.Add(eight)
+		buildingCenterY := pos.Y.Add(eight)
 
-		// Check if near a resource patch
+		// Check if near a resource patch using spatial grid
 		building.NearPatch = false
-		g.resourceQuery.Each(g.World, func(rEntry *donburi.Entry) {
-			resource := components.Resource.Get(rEntry)
-			if !resource.Active || building.NearPatch {
-				return
-			}
-			rPos := components.Position.Get(rEntry)
-			// Resource patch center (assuming 16x16)
-			patchCenterX := rPos.X + 8
-			patchCenterY := rPos.Y + 8
+		centerCol := pos.X.ToInt() / GridCellSize
+		centerRow := pos.Y.ToInt() / GridCellSize
 
-			dx := buildingCenterX - patchCenterX
-			dy := buildingCenterY - patchCenterY
-			distSq := dx*dx + dy*dy
-
-			if distSq <= HarvesterRange*HarvesterRange {
-				building.NearPatch = true
+		// Check nearby cells only
+		for row := centerRow - searchRadius; row <= centerRow+searchRadius && !building.NearPatch; row++ {
+			if row < 0 || row >= GridRows {
+				continue
 			}
-		})
+			for col := centerCol - searchRadius; col <= centerCol+searchRadius && !building.NearPatch; col++ {
+				if col < 0 || col >= GridCols {
+					continue
+				}
+
+				count := g.resourceGridCounts[row][col]
+				for i := 0; i < count && !building.NearPatch; i++ {
+					rEntry := g.resourceGrid[row][col][i]
+					resource := components.Resource.Get(rEntry)
+					if !resource.Active {
+						continue
+					}
+					rPos := components.Position.Get(rEntry)
+					dx := buildingCenterX.Sub(rPos.X.Add(eight))
+					dy := buildingCenterY.Sub(rPos.Y.Add(eight))
+
+					if dx.Mul(dx).Add(dy.Mul(dy)).Lte(rangeSq) {
+						building.NearPatch = true
+					}
+				}
+			}
+		}
 
 		// Generate income if near patch (for building's team)
 		if building.NearPatch {
-			building.IncomeTimer += 1.0 / 60.0
-			if building.IncomeTimer >= 1.0 {
+			building.IncomeTimer = building.IncomeTimer.Add(DtFixed)
+			if building.IncomeTimer.Gte(fixed.One) {
 				g.Gold[building.Team] += IncomePerSecond
-				building.IncomeTimer = 0
+				building.IncomeTimer = fixed.Zero
 			}
 		}
 	})
 }
 
+func (g *RtsGame) rebuildUnitGrid() {
+	// Clear grid counts
+	for row := range g.unitGridCounts {
+		for col := range g.unitGridCounts[row] {
+			g.unitGridCounts[row][col] = 0
+		}
+	}
+
+	// Populate grid with active units
+	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
+		unit := components.Unit.Get(entry)
+		if !unit.Active {
+			return
+		}
+		pos := components.Position.Get(entry)
+		col := pos.X.ToInt() / GridCellSize
+		row := pos.Y.ToInt() / GridCellSize
+
+		// Clamp to grid bounds
+		if col < 0 {
+			col = 0
+		} else if col >= GridCols {
+			col = GridCols - 1
+		}
+		if row < 0 {
+			row = 0
+		} else if row >= GridRows {
+			row = GridRows - 1
+		}
+
+		count := g.unitGridCounts[row][col]
+		if count < MaxUnits {
+			g.unitGrid[row][col][count] = entry
+			g.unitGridCounts[row][col] = count + 1
+		}
+	})
+}
+
 func (g *RtsGame) updateCombat() {
-	const dt = 1.0 / 60.0
+	g.rebuildUnitGrid()
+
+	four := fixed.FromInt(4)
 
 	// All units attack enemies
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
@@ -858,40 +1000,80 @@ func (g *RtsGame) updateCombat() {
 		}
 
 		// Tick down attack timer
-		if unit.AttackTimer > 0 {
-			unit.AttackTimer -= dt
+		if unit.AttackTimer.Gt(fixed.Zero) {
+			unit.AttackTimer = unit.AttackTimer.Sub(DtFixed)
+		}
+
+		// Frame stagger: only search for targets on this unit's frame
+		if unit.NetId%CombatStaggerFrames != g.frameCount%CombatStaggerFrames {
+			return
 		}
 
 		pos := components.Position.Get(entry)
-		unitCenterX := pos.X + 4
-		unitCenterY := pos.Y + 4
+		unitCenterX := pos.X.Add(four)
+		unitCenterY := pos.Y.Add(four)
+		rangeSq := unit.Range.Mul(unit.Range)
 
-		// Find nearest enemy in range
+		// Try to use cached target first
 		var targetEntry *donburi.Entry
-		var targetDistSq float32 = unit.Range * unit.Range
+		if unit.CachedTargetId != 0 {
+			if cachedEntry, ok := g.unitsByNetId[unit.CachedTargetId]; ok && cachedEntry.Valid() {
+				cachedUnit := components.Unit.Get(cachedEntry)
+				if cachedUnit.Active && cachedUnit.Team != unit.Team {
+					cachedPos := components.Position.Get(cachedEntry)
+					dx := unitCenterX.Sub(cachedPos.X.Add(four))
+					dy := unitCenterY.Sub(cachedPos.Y.Add(four))
+					if dx.Mul(dx).Add(dy.Mul(dy)).Lte(rangeSq) {
+						targetEntry = cachedEntry // Cache hit - still valid
+					}
+				}
+			}
+		}
 
-		g.unitQuery.Each(g.World, func(enemyEntry *donburi.Entry) {
+		// Cache miss - search for new target using spatial grid
+		if targetEntry == nil {
+			unit.CachedTargetId = 0 // Clear invalid cache
+			targetDistSq := rangeSq
+
+			centerCol := pos.X.ToInt() / GridCellSize
+			centerRow := pos.Y.ToInt() / GridCellSize
+			searchRadius := unit.Range.ToInt()/GridCellSize + 1
+
+			for row := centerRow - searchRadius; row <= centerRow+searchRadius; row++ {
+				if row < 0 || row >= GridRows {
+					continue
+				}
+				for col := centerCol - searchRadius; col <= centerCol+searchRadius; col++ {
+					if col < 0 || col >= GridCols {
+						continue
+					}
+
+					count := g.unitGridCounts[row][col]
+					for i := 0; i < count; i++ {
+						enemyEntry := g.unitGrid[row][col][i]
+						enemyUnit := components.Unit.Get(enemyEntry)
+						if !enemyUnit.Active || enemyUnit.Team == unit.Team {
+							continue
+						}
+
+						enemyPos := components.Position.Get(enemyEntry)
+						dx := unitCenterX.Sub(enemyPos.X.Add(four))
+						dy := unitCenterY.Sub(enemyPos.Y.Add(four))
+						distSq := dx.Mul(dx).Add(dy.Mul(dy))
+
+						if distSq.Lte(targetDistSq) {
+							targetEntry = enemyEntry
+							targetDistSq = distSq
+						}
+					}
+				}
+			}
+
+			// Cache the new target
 			if targetEntry != nil {
-				return
+				unit.CachedTargetId = components.Unit.Get(targetEntry).NetId
 			}
-			enemyUnit := components.Unit.Get(enemyEntry)
-			if !enemyUnit.Active || enemyUnit.Team == unit.Team { // Skip inactive and allies
-				return
-			}
-
-			enemyPos := components.Position.Get(enemyEntry)
-			enemyCenterX := enemyPos.X + 4
-			enemyCenterY := enemyPos.Y + 4
-
-			dx := unitCenterX - enemyCenterX
-			dy := unitCenterY - enemyCenterY
-			distSq := dx*dx + dy*dy
-
-			if distSq <= targetDistSq {
-				targetEntry = enemyEntry
-				targetDistSq = distSq
-			}
-		})
+		}
 
 		// Update engaging state based on whether enemy is in range
 		// Grace period: ignore enemies for 30 frames after a move order
@@ -899,13 +1081,13 @@ func (g *RtsGame) updateCombat() {
 		if targetEntry != nil && !inGracePeriod {
 			unit.Engaging = true
 			// Attack if cooldown ready
-			if unit.AttackTimer <= 0 {
+			if unit.AttackTimer.Lte(fixed.Zero) {
 				targetUnit := components.Unit.Get(targetEntry)
 				targetPos := components.Position.Get(targetEntry)
 				// Spawn projectile instead of instant damage
 				g.spawnProjectile(
 					unitCenterX, unitCenterY,
-					targetPos.X+4, targetPos.Y+4,
+					targetPos.X.Add(four), targetPos.Y.Add(four),
 					targetUnit.NetId,
 					unit.Damage,
 					unit.Team,
@@ -915,11 +1097,15 @@ func (g *RtsGame) updateCombat() {
 			}
 		} else {
 			unit.Engaging = false
+			unit.CachedTargetId = 0 // Clear cache when disengaging
 		}
 	})
 }
 
 func (g *RtsGame) updateProjectiles() {
+	sixteen := fixed.FromInt(16)
+	arcHeight := fixed.FromInt(12)
+
 	g.projectileQuery.Each(g.World, func(entry *donburi.Entry) {
 		proj := components.Projectile.Get(entry)
 		if !proj.Active {
@@ -927,54 +1113,57 @@ func (g *RtsGame) updateProjectiles() {
 		}
 
 		// Move toward target
-		dx := proj.TargetX - proj.X
-		dy := proj.TargetY - proj.Y
-		distSq := dx*dx + dy*dy
+		dx := proj.TargetX.Sub(proj.X)
+		dy := proj.TargetY.Sub(proj.Y)
+		distSq := dx.Mul(dx).Add(dy.Mul(dy))
 
-		// Hit detection (within 4 pixels)
-		if distSq < 16 {
+		// Hit detection (within 4 pixels, distSq < 16)
+		if distSq.Lt(sixteen) {
 			// Apply damage to target if still alive
 			if targetEntry, ok := g.unitsByNetId[proj.TargetNetId]; ok && targetEntry.Valid() {
 				targetUnit := components.Unit.Get(targetEntry)
 				if targetUnit.Active {
-					targetUnit.Health -= proj.Damage
+					targetUnit.Health = targetUnit.Health.Sub(proj.Damage)
 				}
 			}
 
 			// Tank shells deal splash damage
 			if proj.UnitType == components.UnitTank {
-				g.applySplashDamage(proj.X, proj.Y, proj.Damage*TankSplashDamage, proj.Team, proj.TargetNetId)
-				g.spawnExplosion(proj.X, proj.Y)
+				splashDmg := proj.Damage.Mul(fixed.Fixed(TankSplashDamage))
+				g.applySplashDamage(proj.X, proj.Y, splashDmg, proj.Team, proj.TargetNetId)
+				g.spawnExplosion(proj.X.ToFloat(), proj.Y.ToFloat())
 			}
 
 			proj.Active = false
 			return
 		}
 
-		// Move projectile
-		if distSq > 0 {
-			invDist := proj.Speed / sqrt(distSq)
-			proj.X += dx * invDist
-			proj.Y += dy * invDist
+		// Move projectile using inverse sqrt
+		if distSq.Gt(fixed.Zero) {
+			invSqrt := fixed.InvSqrt(distSq)
+			vx := dx.Mul(proj.Speed).Mul(invSqrt)
+			vy := dy.Mul(proj.Speed).Mul(invSqrt)
+			proj.X = proj.X.Add(vx)
+			proj.Y = proj.Y.Add(vy)
 
 			// Update progress for arc calculation
-			if proj.TotalDist > 0 {
-				remaining := sqrt(distSq)
-				proj.Progress = 1.0 - (remaining / proj.TotalDist)
+			if proj.TotalDist.Gt(fixed.Zero) {
+				remaining := fixed.Sqrt(distSq)
+				proj.Progress = fixed.One.Sub(remaining.Div(proj.TotalDist))
 			}
 
 			// Calculate arc height for tank shells (parabolic)
 			if proj.UnitType == components.UnitTank {
 				// Arc peaks at 50% progress: z = 4 * h * p * (1 - p)
-				arcHeight := float32(12.0) // Max height of arc
-				proj.Z = 4.0 * arcHeight * proj.Progress * (1.0 - proj.Progress)
+				proj.Z = fixed.FromInt(4).Mul(arcHeight).Mul(proj.Progress).Mul(fixed.One.Sub(proj.Progress))
 			}
 		}
 	})
 }
 
-func (g *RtsGame) applySplashDamage(x, y, damage float32, attackerTeam, excludeNetId int) {
-	radiusSq := float32(TankSplashRadius * TankSplashRadius)
+func (g *RtsGame) applySplashDamage(x, y, damage fixed.Fixed, attackerTeam, excludeNetId int) {
+	radiusSq := fixed.FromInt(TankSplashRadius * TankSplashRadius)
+	four := fixed.FromInt(4)
 
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
 		unit := components.Unit.Get(entry)
@@ -983,15 +1172,15 @@ func (g *RtsGame) applySplashDamage(x, y, damage float32, attackerTeam, excludeN
 		}
 
 		pos := components.Position.Get(entry)
-		centerX := pos.X + 4
-		centerY := pos.Y + 4
+		centerX := pos.X.Add(four)
+		centerY := pos.Y.Add(four)
 
-		dx := centerX - x
-		dy := centerY - y
-		distSq := dx*dx + dy*dy
+		dx := centerX.Sub(x)
+		dy := centerY.Sub(y)
+		distSq := dx.Mul(dx).Add(dy.Mul(dy))
 
-		if distSq < radiusSq {
-			unit.Health -= damage
+		if distSq.Lt(radiusSq) {
+			unit.Health = unit.Health.Sub(damage)
 		}
 	})
 }
@@ -1030,18 +1219,21 @@ func (g *RtsGame) updateExplosions() {
 func (g *RtsGame) removeDeadUnits() {
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
 		unit := components.Unit.Get(entry)
-		if unit.Active && unit.Health <= 0 {
+		if unit.Active && unit.Health.Lte(fixed.Zero) {
 			unit.Active = false // Return to pool
 		}
 	})
 }
 
-const cursorSnapRadius float32 = 12
+var cursorSnapRadius = fixed.FromInt(12)
 
 func (g *RtsGame) snapCursorToUnit() {
 	localTeam := netcmd.GetLocalTeam()
 	var closest *donburi.Entry
-	var closestDistSq float32 = cursorSnapRadius * cursorSnapRadius
+	closestDistSq := cursorSnapRadius.Mul(cursorSnapRadius)
+	four := fixed.FromInt(4)
+	cursorX := fixed.FromFloat(g.Cursor.X)
+	cursorY := fixed.FromFloat(g.Cursor.Y)
 
 	g.unitQuery.Each(g.World, func(entry *donburi.Entry) {
 		unit := components.Unit.Get(entry)
@@ -1050,14 +1242,14 @@ func (g *RtsGame) snapCursorToUnit() {
 		}
 
 		pos := components.Position.Get(entry)
-		centerX := pos.X + 4
-		centerY := pos.Y + 4
+		centerX := pos.X.Add(four)
+		centerY := pos.Y.Add(four)
 
-		dx := g.Cursor.X - centerX
-		dy := g.Cursor.Y - centerY
-		distSq := dx*dx + dy*dy
+		dx := cursorX.Sub(centerX)
+		dy := cursorY.Sub(centerY)
+		distSq := dx.Mul(dx).Add(dy.Mul(dy))
 
-		if distSq < closestDistSq {
+		if distSq.Lt(closestDistSq) {
 			closestDistSq = distSq
 			closest = entry
 		}
@@ -1065,8 +1257,8 @@ func (g *RtsGame) snapCursorToUnit() {
 
 	if closest != nil {
 		pos := components.Position.Get(closest)
-		g.Cursor.X = pos.X + 4
-		g.Cursor.Y = pos.Y + 4
+		g.Cursor.X = pos.X.Add(four).ToFloat()
+		g.Cursor.Y = pos.Y.Add(four).ToFloat()
 	}
 }
 
@@ -1098,7 +1290,7 @@ func (g *RtsGame) collectMinimapDots() []MinimapDot {
 			return
 		}
 		pos := components.Position.Get(entry)
-		g.minimapDots[g.minimapDotCount] = MinimapDot{X: pos.X + 8, Y: pos.Y + 8, Color: 10, Size: 1}
+		g.minimapDots[g.minimapDotCount] = MinimapDot{X: pos.X.ToFloat() + 8, Y: pos.Y.ToFloat() + 8, Color: 10, Size: 1}
 		g.minimapDotCount++
 	})
 
@@ -1113,7 +1305,7 @@ func (g *RtsGame) collectMinimapDots() []MinimapDot {
 		if building.Team != localTeam {
 			color = 12 // Blue for enemy
 		}
-		g.minimapDots[g.minimapDotCount] = MinimapDot{X: pos.X + 8, Y: pos.Y + 8, Color: color, Size: 2}
+		g.minimapDots[g.minimapDotCount] = MinimapDot{X: pos.X.ToFloat() + 8, Y: pos.Y.ToFloat() + 8, Color: color, Size: 2}
 		g.minimapDotCount++
 	})
 
@@ -1128,7 +1320,7 @@ func (g *RtsGame) collectMinimapDots() []MinimapDot {
 		if unit.Team != localTeam {
 			color = 12 // Blue for enemy
 		}
-		g.minimapDots[g.minimapDotCount] = MinimapDot{X: pos.X + 4, Y: pos.Y + 4, Color: color, Size: 1}
+		g.minimapDots[g.minimapDotCount] = MinimapDot{X: pos.X.ToFloat() + 4, Y: pos.Y.ToFloat() + 4, Color: color, Size: 1}
 		g.minimapDotCount++
 	})
 
@@ -1158,8 +1350,8 @@ func (g *RtsGame) Draw() {
 			return
 		}
 		pos := components.Position.Get(entry)
-		sx := int(pos.X - camX)
-		sy := int(pos.Y - camY)
+		sx := int(pos.X.ToFloat() - camX)
+		sy := int(pos.Y.ToFloat() - camY)
 
 		// Skip if off screen
 		if sx < -16 || sx > ScreenW+16 || sy < -16 || sy > ScreenH+16 {
@@ -1178,8 +1370,8 @@ func (g *RtsGame) Draw() {
 		pos := components.Position.Get(entry)
 		sel := components.Selectable.Get(entry)
 
-		sx := int(pos.X - camX)
-		sy := int(pos.Y - camY)
+		sx := int(pos.X.ToFloat() - camX)
+		sy := int(pos.Y.ToFloat() - camY)
 
 		// Skip if off screen
 		if sx < -16 || sx > ScreenW+16 || sy < -16 || sy > ScreenH+16 {
@@ -1202,8 +1394,8 @@ func (g *RtsGame) Draw() {
 		}
 
 		// Production bar
-		if building.Producing && building.ProduceTime > 0 {
-			progress := building.ProduceTimer / building.ProduceTime
+		if building.Producing && building.ProduceTime.Gt(fixed.Zero) {
+			progress := building.ProduceTimer.Div(building.ProduceTime).ToFloat()
 			DrawProductionBar(sx, sy+18, progress, 16)
 		}
 
@@ -1214,8 +1406,8 @@ func (g *RtsGame) Draw() {
 
 		// Rally flag
 		if building.RallySet {
-			rx := int(building.RallyX - camX)
-			ry := int(building.RallyY - camY)
+			rx := int(building.RallyX.ToFloat() - camX)
+			ry := int(building.RallyY.ToFloat() - camY)
 			DrawRallyFlag(rx, ry)
 			// Dotted line to rally
 			p8.Color(10)
@@ -1237,8 +1429,8 @@ func (g *RtsGame) Draw() {
 		pos := components.Position.Get(entry)
 		sel := components.Selectable.Get(entry)
 
-		sx := int(pos.X - camX)
-		sy := int(pos.Y - camY)
+		sx := int(pos.X.ToFloat() - camX)
+		sy := int(pos.Y.ToFloat() - camY)
 
 		// Skip if off screen
 		if sx < -8 || sx > ScreenW+8 || sy < -8 || sy > ScreenH+8 {
@@ -1255,7 +1447,7 @@ func (g *RtsGame) Draw() {
 		DrawUnit(sx, sy, unit.Type, teamColor)
 
 		// Health bar above unit
-		DrawHealthBar(sx, sy-3, unit.Health, unit.MaxHealth, 8)
+		DrawHealthBar(sx, sy-3, unit.Health.ToFloat(), unit.MaxHealth.ToFloat(), 8)
 
 		// Selection indicator
 		if sel.Selected {
@@ -1268,8 +1460,8 @@ func (g *RtsGame) Draw() {
 			target := components.Target.Get(entry)
 			if target.Active {
 				p8.Color(11)
-				tx := int(target.X - camX)
-				ty := int(target.Y - camY)
+				tx := int(target.X.ToFloat() - camX)
+				ty := int(target.Y.ToFloat() - camY)
 				p8.Line(sx+4, sy+4, tx, ty)
 			}
 		}
@@ -1282,15 +1474,15 @@ func (g *RtsGame) Draw() {
 			return
 		}
 
-		sx := int(proj.X - camX)
-		sy := int(proj.Y - camY)
+		sx := int(proj.X.ToFloat() - camX)
+		sy := int(proj.Y.ToFloat() - camY)
 
 		// Skip if off screen (account for arc height)
 		if sx < -4 || sx > ScreenW+4 || sy < -20 || sy > ScreenH+4 {
 			return
 		}
 
-		DrawProjectile(sx, sy, proj.Z, proj.Team, proj.UnitType)
+		DrawProjectile(sx, sy, proj.Z.ToFloat(), proj.Team, proj.UnitType)
 	})
 
 	// Draw explosions
@@ -1406,13 +1598,3 @@ func itoa(n int) string {
 	return s
 }
 
-func sqrt(x float32) float32 {
-	if x <= 0 {
-		return 0
-	}
-	z := x / 2
-	for i := 0; i < 10; i++ {
-		z = (z + x/z) / 2
-	}
-	return z
-}
